@@ -145,4 +145,3 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY lock_free_array {
 };
 }  // namespace ds
 ATFRAMEWORK_UTILS_NAMESPACE_END
-
