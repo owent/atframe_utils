@@ -399,6 +399,42 @@ CASE_TEST(crypto_dh, dh) {
 
   CASE_MSG_INFO() << "Test DH algorithm " << test_times << " times, key len " << key_bits << " bits. " << std::endl;
 }
+
+CASE_TEST(crypto_dh, dh_invalid_pem_resets_context_cleanly) {
+#  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL)
+  if (!openssl_test_inited_for_dh) {
+    openssl_test_inited_for_dh = std::make_shared<openssl_test_init_wrapper_for_dh>();
+  }
+#  endif
+
+  atfw::util::crypto::dh::shared_context::ptr_t svr_shctx = atfw::util::crypto::dh::shared_context::create();
+
+  // Existing non-PEM file must fail decoding, release resources, and reset context state.
+  atfw::util::crypto::dh::error_code_t invalid_ret = svr_shctx->init(__FILE__);
+#  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_MBEDTLS)
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInitDhparam, invalid_ret);
+#  else
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kReadDhparamFile, invalid_ret);
+#  endif
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::method_t::kInvalid, svr_shctx->get_method());
+
+  // After a failed init, the same shared_context can still be initialized with valid DH params.
+  std::string dir;
+  CASE_EXPECT_TRUE(atfw::util::file_system::dirname(__FILE__, 0, dir, 2));
+  dir += atfw::util::file_system::DIRECTORY_SEPARATOR;
+  dir += "resource";
+  dir += atfw::util::file_system::DIRECTORY_SEPARATOR;
+  dir += "test-dhparam.pem";
+
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, svr_shctx->init(dir.c_str()));
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::method_t::kDh, svr_shctx->get_method());
+
+  atfw::util::crypto::dh svr_dh;
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, svr_dh.init(svr_shctx));
+  std::vector<unsigned char> switch_params;
+  CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, svr_dh.make_params(switch_params));
+  CASE_EXPECT_GT(switch_params.size(), 0u);
+}
 #endif
 
 CASE_TEST(crypto_dh, ecdh) {

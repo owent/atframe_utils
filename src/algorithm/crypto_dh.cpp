@@ -2599,26 +2599,34 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
         }
         details::reset(dh_param_->param);
         dh_param_->param = BIO_new_mem_buf(dh_param_->param_buffer.data(), static_cast<int>(pem_sz));
-
-        details::openssl_raii<EVP_PKEY> params_key{EVP_PKEY_new()};
-        if (nullptr == params_key.get()) {
+        if (nullptr == dh_param_->param) {
           ret = error_code_t::kMalloc;
           break;
         }
 
+        details::openssl_raii<EVP_PKEY> params_key{nullptr};
+
 #      ifdef CRYPTO_USE_OPENSSL_WITH_OSSL_APIS
         // Just like codes in <openssl-3.0.0>/apps/dhparam.c
+        // OSSL_DECODER_CTX_new_for_pkey writes a newly allocated EVP_PKEY* into *pkey on success,
+        // so params_key must start as nullptr rather than pre-allocating with EVP_PKEY_new().
         details::openssl_raii<OSSL_DECODER_CTX> test_decoder_ctx{OSSL_DECODER_CTX_new_for_pkey(
             &params_key.ref(), nullptr, nullptr, "DH", OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS, nullptr, nullptr)};
         if (!test_decoder_ctx) {
           ret = error_code_t::kReadDhparamFile;
           break;
         }
-        if (!OSSL_DECODER_from_bio(test_decoder_ctx.get(), dh_param_->param)) {
+        if (!OSSL_DECODER_from_bio(test_decoder_ctx.get(), dh_param_->param) || nullptr == params_key.get()) {
           ret = error_code_t::kReadDhparamFile;
           break;
         }
 #      else
+        params_key.ref() = EVP_PKEY_new();
+        if (nullptr == params_key.get()) {
+          ret = error_code_t::kMalloc;
+          break;
+        }
+
         // check
         details::openssl_raii<DH> test_dh_ctx(PEM_read_bio_DHparams(dh_param_->param, nullptr, nullptr, nullptr));
         if (!test_dh_ctx) {
@@ -2654,6 +2662,10 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
 
         details::reset(dh_param_->keygen_ctx);
         dh_param_->keygen_ctx = details::initialize_pkey_ctx_by_pkey(params_key.get(), true, false);
+        if (nullptr == dh_param_->keygen_ctx) {
+          ret = error_code_t::kNotSupport;
+          break;
+        }
       } while (false);
 
       if (error_code_t::kOk != ret) {
@@ -2676,9 +2688,8 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
         if (0 != mbedtls_dhm_parse_dhm(&test_dh_ctx, reinterpret_cast<const unsigned char *>(dh_param_->param.data()),
                                        pem_sz + 1)) {
           ret = error_code_t::kInitDhparam;
-        } else {
-          mbedtls_dhm_free(&test_dh_ctx);
         }
+        mbedtls_dhm_free(&test_dh_ctx);
 
         if (error_code_t::kOk != ret) {
           dh_param_->param.clear();
@@ -2765,6 +2776,8 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(method_t method)
   int res =
       mbedtls_ctr_drbg_seed(&random_engine_->ctr_drbg, mbedtls_entropy_func, &random_engine_->entropy, nullptr, 0);
   if (0 != res) {
+    mbedtls_ctr_drbg_free(&random_engine_->ctr_drbg);
+    mbedtls_entropy_free(&random_engine_->entropy);
     // clear DH or ECDH data
     dh_param_->param.clear();
     return error_code_t::kInitRandomEngine;
