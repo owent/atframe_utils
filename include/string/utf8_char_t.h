@@ -61,31 +61,48 @@
 ATFRAMEWORK_UTILS_NAMESPACE_BEGIN
 namespace string {
 struct ATFRAMEWORK_UTILS_API_HEAD_ONLY utf8_char_t {
-  explicit utf8_char_t(const char *str) noexcept {
+  explicit utf8_char_t(const char *str) noexcept : data{} {
     if (nullptr == str) {
-      memset(data, 0, sizeof(data));
       return;
     }
     size_t len = length(str);
     for (size_t i = 0; i < len; ++i) {
       data[i] = str[i];
+      if ('\0' == str[i]) {
+        break;
+      }
     }
   }
 
-  explicit utf8_char_t(const std::string &str) noexcept {
-    if (str.empty()) {
-      memset(data, 0, sizeof(data));
+  utf8_char_t(const char *str, size_t max_len) noexcept : data{} {
+    if (nullptr == str || 0 == max_len) {
       return;
     }
-
-    size_t len = length(str.c_str());
+    size_t len = length(str);
+    if (len > max_len) {
+      len = max_len;
+    }
     for (size_t i = 0; i < len; ++i) {
       data[i] = str[i];
     }
   }
 
-  utf8_char_t(char c) noexcept {  // NOLINT(runtime/explicit)
-    c &= 0x7f;                    // protect invalid char
+  explicit utf8_char_t(const std::string &str) noexcept : data{} {
+    if (str.empty()) {
+      return;
+    }
+
+    size_t len = length(str.data());
+    if (len > str.size()) {
+      len = str.size();
+    }
+    for (size_t i = 0; i < len; ++i) {
+      data[i] = str[i];
+    }
+  }
+
+  utf8_char_t(char c) noexcept : data{} {  // NOLINT(runtime/explicit)
+    c &= 0x7f;                             // protect invalid char
     data[0] = c;
   }
 
@@ -222,18 +239,22 @@ struct ATFRAMEWORK_UTILS_API_HEAD_ONLY utf8_char_t {
   template <typename CH, typename CHT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY friend std::basic_ostream<CH, CHT> &operator<<(std::basic_ostream<CH, CHT> &os,
                                                                                  const utf8_char_t &self) {
-    os.write(reinterpret_cast<const CH *>(&self.data[0]), self.length());
+    static_assert(1 == sizeof(CH), "utf8_char_t stream serialization requires a byte stream");
+    os.write(reinterpret_cast<const CH *>(&self.data[0]), static_cast<std::streamsize>(self.length()));
     return os;
   }
 
   template <typename CH, typename CHT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY friend std::basic_istream<CH, CHT> &operator>>(std::basic_istream<CH, CHT> &is,
                                                                                  utf8_char_t &self) {
-    self.data[0] = 0;
-    is.read(reinterpret_cast<CH *>(&self.data[0]), 1);
+    static_assert(1 == sizeof(CH), "utf8_char_t stream deserialization requires a byte stream");
+    memset(self.data, 0, sizeof(self.data));
+    if (!is.read(reinterpret_cast<CH *>(&self.data[0]), 1)) {
+      return is;
+    }
     size_t len = self.length();
     if (len > 1) {
-      is.read(reinterpret_cast<CH *>(&self.data[1]), len - 1);
+      is.read(reinterpret_cast<CH *>(&self.data[1]), static_cast<std::streamsize>(len - 1));
     }
     return is;
   }

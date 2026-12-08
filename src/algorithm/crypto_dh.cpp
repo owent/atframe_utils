@@ -1397,6 +1397,9 @@ static constexpr int libressl_mlkem_rank(ml_kem_param_set_t param_set) noexcept 
              ? MLKEM768_RANK
              : ((ml_kem_param_set_t::kMlKem1024 == param_set) ? MLKEM1024_RANK : 0);
 }
+
+// Route deallocation back into libcrypto so Windows DLL builds with mismatched CRTs free on the allocating heap.
+static void libressl_mlkem_free(void *ptr) noexcept { OPENSSL_free(ptr); }
 #  endif
 
 struct kem_aliases_t {
@@ -1882,14 +1885,14 @@ static bool kem_validate_peer_public_key(const kem_algorithm_info_t &info, const
   CBS_init(&cbs, pq_pub, info.pq_public_size);
 #      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
   if (ml_kem_param_set_t::kMlKem768 == info.pq_param_set) {
-    struct MLKEM768_public_key parsed_pub;
-    return 1 == MLKEM768_parse_public_key(&parsed_pub, &cbs);
+    std::unique_ptr<struct MLKEM768_public_key> parsed_pub = gsl::make_unique<struct MLKEM768_public_key>();
+    return parsed_pub && 1 == MLKEM768_parse_public_key(parsed_pub.get(), &cbs);
   }
 #      endif
 #      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
   if (ml_kem_param_set_t::kMlKem1024 == info.pq_param_set) {
-    struct MLKEM1024_public_key parsed_pub;
-    return 1 == MLKEM1024_parse_public_key(&parsed_pub, &cbs);
+    std::unique_ptr<struct MLKEM1024_public_key> parsed_pub = gsl::make_unique<struct MLKEM1024_public_key>();
+    return parsed_pub && 1 == MLKEM1024_parse_public_key(parsed_pub.get(), &cbs);
   }
 #      endif
   return false;
@@ -2131,25 +2134,35 @@ static dh::error_code_t kem_encapsulate_backend(dh &self, const kem_algorithm_in
   bool pq_encapped = false;
 #      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
   if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set) {
-    struct MLKEM768_public_key parsed_pub;
-    if (1 != MLKEM768_parse_public_key(&parsed_pub, &cbs)) {
+    std::unique_ptr<struct MLKEM768_public_key> parsed_pub = gsl::make_unique<struct MLKEM768_public_key>();
+    if (!parsed_pub) {
+      ciphertext.clear();
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kMalloc);
+    }
+    if (1 != MLKEM768_parse_public_key(parsed_pub.get(), &cbs)) {
       ciphertext.clear();
       secure_clear_vector(shared_secret);
       return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
     }
-    MLKEM768_encap(pq_ct_ptr, pq_ss_ptr, &parsed_pub);
+    MLKEM768_encap(pq_ct_ptr, pq_ss_ptr, parsed_pub.get());
     pq_encapped = true;
   }
 #      endif
 #      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
   if (ml_kem_param_set_t::kMlKem1024 == kem_info.pq_param_set) {
-    struct MLKEM1024_public_key parsed_pub;
-    if (1 != MLKEM1024_parse_public_key(&parsed_pub, &cbs)) {
+    std::unique_ptr<struct MLKEM1024_public_key> parsed_pub = gsl::make_unique<struct MLKEM1024_public_key>();
+    if (!parsed_pub) {
+      ciphertext.clear();
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kMalloc);
+    }
+    if (1 != MLKEM1024_parse_public_key(parsed_pub.get(), &cbs)) {
       ciphertext.clear();
       secure_clear_vector(shared_secret);
       return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
     }
-    MLKEM1024_encap(pq_ct_ptr, pq_ss_ptr, &parsed_pub);
+    MLKEM1024_encap(pq_ct_ptr, pq_ss_ptr, parsed_pub.get());
     pq_encapped = true;
   }
 #      endif
@@ -2248,8 +2261,8 @@ static dh::error_code_t kem_decapsulate_backend(dh &self, const kem_algorithm_in
 }
 
 #    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
-// LibreSSL 4.2+ <openssl/mlkem.h>: opaque rank-based ML-KEM API allocates output buffers via
-// malloc (caller must cleanse secrets and release with std::free) and pairs with EVP_PKEY ECDH.
+// LibreSSL 4.2+ <openssl/mlkem.h>: opaque rank-based ML-KEM API allocates output buffers inside libcrypto
+// (caller must cleanse outputs and release via OPENSSL_free/CRYPTO_free) and pairs with EVP_PKEY ECDH.
 static dh::error_code_t kem_generate_keypair_backend(dh &self, const kem_algorithm_info_t &kem_info,
                                                      dh::dh_context_t &dh_context,
                                                      std::vector<unsigned char> &public_key) {
@@ -2268,7 +2281,7 @@ static dh::error_code_t kem_generate_keypair_backend(dh &self, const kem_algorit
   uint8_t *raw_pq_pub = nullptr;
   size_t raw_pq_pub_size = 0;
   int generated = MLKEM_generate_key(priv.get(), &raw_pq_pub, &raw_pq_pub_size, nullptr, nullptr);
-  std::unique_ptr<uint8_t, decltype(&std::free)> public_buffer{raw_pq_pub, std::free};
+  std::unique_ptr<uint8_t, decltype(&libressl_mlkem_free)> public_buffer{raw_pq_pub, libressl_mlkem_free};
   if (1 != generated || !public_buffer || raw_pq_pub_size != kem_info.pq_public_size) {
     return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
   }
@@ -2327,14 +2340,19 @@ static dh::error_code_t kem_encapsulate_backend(dh &self, const kem_algorithm_in
   size_t raw_ss_size = 0;
   int encap_ok = MLKEM_encap(parsed_pub, &raw_ct, &raw_ct_size, &raw_ss, &raw_ss_size);
   MLKEM_public_key_free(parsed_pub);
-  std::unique_ptr<uint8_t, decltype(&std::free)> ciphertext_buffer{raw_ct, std::free};
+  auto release_ciphertext = gsl::finally([raw_ct, raw_ct_size] {
+    if (nullptr != raw_ct) {
+      OPENSSL_cleanse(raw_ct, raw_ct_size);
+      libressl_mlkem_free(raw_ct);
+    }
+  });
   auto release_secret = gsl::finally([raw_ss, raw_ss_size] {
     if (nullptr != raw_ss) {
       OPENSSL_cleanse(raw_ss, raw_ss_size);
-      std::free(raw_ss);
+      libressl_mlkem_free(raw_ss);
     }
   });
-  if (1 != encap_ok || !ciphertext_buffer || nullptr == raw_ss || raw_ct_size != kem_info.pq_ciphertext_size ||
+  if (1 != encap_ok || nullptr == raw_ct || nullptr == raw_ss || raw_ct_size != kem_info.pq_ciphertext_size ||
       raw_ss_size != kem_info.pq_secret_size) {
     return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
   }
@@ -2351,7 +2369,7 @@ static dh::error_code_t kem_encapsulate_backend(dh &self, const kem_algorithm_in
   unsigned char *classical_ss_ptr =
       kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
 
-  memcpy(pq_ct_ptr, ciphertext_buffer.get(), raw_ct_size);
+  memcpy(pq_ct_ptr, raw_ct, raw_ct_size);
   memcpy(pq_ss_ptr, raw_ss, raw_ss_size);
 
   // Perform ephemeral classical ECDH for hybrid algorithms.
@@ -2385,7 +2403,7 @@ static dh::error_code_t kem_decapsulate_backend(dh &self, const kem_algorithm_in
   auto release_secret = gsl::finally([raw_ss, raw_ss_size] {
     if (nullptr != raw_ss) {
       OPENSSL_cleanse(raw_ss, raw_ss_size);
-      std::free(raw_ss);
+      libressl_mlkem_free(raw_ss);
     }
   });
   if (1 != decap_ok || nullptr == raw_ss || raw_ss_size != kem_info.pq_secret_size) {
@@ -3340,6 +3358,7 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::make_params(std::vector<unsigned char
       }
 
       if (raw_public_key.size() > std::numeric_limits<uint16_t>::max()) {
+        details::clear_kem_context(*dh_context_);
         ret = details::setup_errorno(*this, 0, error_code_t::kInitDhGenerateKey);
         break;
       }

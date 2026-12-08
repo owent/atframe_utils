@@ -1271,4 +1271,83 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
   }
 }
 
+CASE_TEST(crypto_dh, kem_repeated_rekey_and_close_reuse) {
+#if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
+    defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
+  if (!openssl_test_inited_for_dh) {
+    openssl_test_inited_for_dh = std::make_shared<openssl_test_init_wrapper_for_dh>();
+  }
+#endif
+
+  const char *targets[] = {"x25519mlkem768", "secp256r1mlkem768", "secp384r1mlkem1024", "ml-kem-768", "ml-kem-1024"};
+  for (const char *target_name : targets) {
+    if (!crypto_dh_test_has_kem(target_name)) {
+      continue;
+    }
+
+    auto server_ctx = atfw::util::crypto::dh::shared_context::create();
+    auto client_ctx = atfw::util::crypto::dh::shared_context::create();
+    std::string full_name = std::string("kem:") + target_name;
+    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_ctx->init(full_name.c_str()));
+    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_ctx->init(atfw::util::crypto::dh::method_t::kKem));
+
+    atfw::util::crypto::dh server_dh;
+    atfw::util::crypto::dh client_dh;
+
+    // Exercise repeated key generation, read_params replacement, failed read_public/encap, and close/re-init cycles
+    // on the same dh instances so ASan/LSan verifies zero leaks or dangling handles across every backend.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.init(server_ctx));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_dh.init(client_ctx));
+
+      std::vector<unsigned char> params_first;
+      std::vector<unsigned char> params_second;
+      std::vector<unsigned char> ct_first;
+      std::vector<unsigned char> ct_second;
+      atfw::util::crypto::dh::secret_buffer client_secret;
+      atfw::util::crypto::dh::secret_buffer server_secret;
+
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.make_params(params_first));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.make_params(params_second));
+
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     client_dh.read_params(params_first.data(), params_first.size()));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     client_dh.read_params(params_second.data(), params_second.size()));
+
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_dh.make_public(ct_first));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_dh.make_public(ct_second));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_dh.calc_secret(client_secret));
+
+      // Self-aliased read_public(buf.data(), buf.size(), &buf) in responder mode must also succeed cleanly.
+      atfw::util::crypto::dh responder_dh;
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, responder_dh.init(server_ctx));
+      std::vector<unsigned char> aliased_buf;
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.make_public(aliased_buf));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     responder_dh.read_public(aliased_buf.data(), aliased_buf.size(), &aliased_buf));
+      atfw::util::crypto::dh::secret_buffer responder_secret;
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, responder_dh.calc_secret(responder_secret));
+      atfw::util::crypto::dh::secret_buffer server_alias_secret;
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     server_dh.calc_secret(server_alias_secret, aliased_buf.data(), aliased_buf.size()));
+      CASE_EXPECT_EQ(responder_secret.size(), server_alias_secret.size());
+      if (responder_secret.size() == server_alias_secret.size() && !responder_secret.empty()) {
+        CASE_EXPECT_EQ(0, memcmp(responder_secret.data(), server_alias_secret.data(), responder_secret.size()));
+      }
+
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     server_dh.read_public(ct_second.data(), ct_second.size()));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.calc_secret(server_secret));
+      CASE_EXPECT_EQ(client_secret.size(), server_secret.size());
+      if (client_secret.size() == server_secret.size() && !client_secret.empty()) {
+        CASE_EXPECT_EQ(0, memcmp(client_secret.data(), server_secret.data(), server_secret.size()));
+      }
+
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.close());
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_dh.close());
+    }
+  }
+}
+
 #endif

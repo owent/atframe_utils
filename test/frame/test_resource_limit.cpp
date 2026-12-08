@@ -712,7 +712,7 @@ static int64_t clamp_permyriad(int64_t permyriad) {
 }
 
 // True when the scope configures any memory field, including a negative value (explicitly disabled).
-static bool has_explicit_memory_limit(const test_resource_limit_options &options) {
+ATFW_EXPLICIT_UNUSED_ATTR static bool has_explicit_memory_limit(const test_resource_limit_options &options) {
   return options.memory_limit_bytes != 0 || options.memory_limit_physical_memory_permyriad != 0 ||
          options.memory_limit_physical_and_virtual_permyriad != 0;
 }
@@ -1066,7 +1066,7 @@ static void print_resource_limit_summary(const resource_limit_state_t &state) {
 
 // The OS-level memory cap must cover every explicitly configured scope limit so a relaxed suite/case is
 // not throttled by the program scope cap. The watchdog still enforces the per-scope resolved caps.
-static uint64_t resolve_os_memory_cap(const resource_limit_state_t &state) {
+ATFW_EXPLICIT_UNUSED_ATTR static uint64_t resolve_os_memory_cap(const resource_limit_state_t &state) {
   uint64_t ret = state.program_memory_limit_bytes;
   for (std::unordered_map<std::string, test_resource_limit_options>::const_iterator iter = state.suite_options.begin();
        iter != state.suite_options.end(); ++iter) {

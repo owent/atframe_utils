@@ -17,11 +17,13 @@
 #include <assert.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <istream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <set>
 #include <streambuf>
@@ -72,23 +74,36 @@ class actrie_load_streambuf : public std::basic_streambuf<Char, Traits> {
   size_t remaining_;
 };
 
+static constexpr uint32_t kMaxVarintValue = (1U << 30U) - 1U;
+static constexpr uint32_t kDefaultMaxSkipChars = 1U << 16U;
+
 template <typename TC, typename TCTT>
-ATFRAMEWORK_UTILS_API_HEAD_ONLY void write_varint(std::basic_ostream<TC, TCTT> &os, uint32_t value) {
-  if (value >= (1U << 30U)) {
-    std::abort();
+ATFRAMEWORK_UTILS_API_HEAD_ONLY bool try_write_varint(std::basic_ostream<TC, TCTT> &os, size_t value) {
+  static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
+  if (value > static_cast<size_t>(kMaxVarintValue)) {
+    os.setstate(std::ios_base::failbit);
+    return false;
   }
+  uint32_t encoded = static_cast<uint32_t>(value);
   uint32_t extra_bytes = 0;
-  for (uint32_t head = value; head >= (1U << 6U); head >>= 8U) {
+  for (uint32_t head = encoded; head >= (1U << 6U); head >>= 8U) {
     ++extra_bytes;
   }
-  os.put(static_cast<TC>((value >> (extra_bytes * 8U)) | (extra_bytes << 6U)));
+  os.put(static_cast<TC>((encoded >> (extra_bytes * 8U)) | (extra_bytes << 6U)));
   for (; extra_bytes > 0; --extra_bytes) {
-    os.put(static_cast<TC>((value >> ((extra_bytes - 1U) * 8U)) & 0xFFU));
+    os.put(static_cast<TC>((encoded >> ((extra_bytes - 1U) * 8U)) & 0xFFU));
   }
+  return static_cast<bool>(os);
+}
+
+template <typename TC, typename TCTT>
+ATFRAMEWORK_UTILS_API_HEAD_ONLY void write_varint(std::basic_ostream<TC, TCTT> &os, uint32_t value) {
+  try_write_varint(os, static_cast<size_t>(value));
 }
 
 template <typename TC, typename TCTT>
 ATFRAMEWORK_UTILS_API_HEAD_ONLY bool try_read_varint(std::basic_istream<TC, TCTT> &is, uint32_t &out) {
+  static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
   auto next = is.get();
   if (TCTT::eq_int_type(next, TCTT::eof())) {
     out = 0;
@@ -110,6 +125,7 @@ ATFRAMEWORK_UTILS_API_HEAD_ONLY bool try_read_varint(std::basic_istream<TC, TCTT
 
 template <typename TC, typename TCTT>
 ATFRAMEWORK_UTILS_API_HEAD_ONLY uint32_t read_varint(std::basic_istream<TC, TCTT> &is) {
+  static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
   uint32_t ret = 0;
   try_read_varint(is, ret);
   return ret;
@@ -165,6 +181,12 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_skip_charset<CH, 1> {
     return is;
   }
 
+  template <typename OCH, typename OTCTT>
+  ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load(std::basic_istream<OCH, OTCTT> &is, uint32_t) {
+    static_assert(1 == sizeof(OCH), "AC serialization requires a byte stream");
+    return static_cast<bool>(is >> *this);
+  }
+
  private:
   static constexpr size_t kBitsPerByte = 8;
   static constexpr size_t kSkipCodeSize = (size_t{1} << (sizeof(CH) * kBitsPerByte)) / kBitsPerByte;
@@ -186,11 +208,36 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_skip_charset {
   inline bool operator[](CH c) const { return test(c); }
 
   template <typename OCH, typename OTCTT>
+  ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load(std::basic_istream<OCH, OTCTT> &is, uint32_t max_entries) {
+    static_assert(1 == sizeof(OCH), "AC serialization requires a byte stream");
+    uint32_t sz = 0;
+    skip_code_.clear();
+    if (!try_read_varint(is, sz) || sz > max_entries) {
+      is.setstate(std::ios_base::failbit);
+      return false;
+    }
+    for (uint32_t i = 0; i < sz; ++i) {
+      CH c(static_cast<char>(0));
+      if (!(is >> c)) {
+        skip_code_.clear();
+        return false;
+      }
+      skip_code_.insert(c);
+    }
+    return true;
+  }
+
+  template <typename OCH, typename OTCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY friend std::basic_ostream<OCH, OTCTT> &operator<<(std::basic_ostream<OCH, OTCTT> &os,
                                                                                     const self_t &self) {
-    write_varint(os, static_cast<uint32_t>(self.skip_code_.size()));
-    for (typename std::set<CH>::iterator iter = self.skip_code_.begin(); iter != self.skip_code_.end(); ++iter) {
-      os << *iter;
+    static_assert(1 == sizeof(OCH), "AC serialization requires a byte stream");
+    if (!try_write_varint(os, self.skip_code_.size())) {
+      return os;
+    }
+    for (typename std::set<CH>::const_iterator iter = self.skip_code_.begin(); iter != self.skip_code_.end(); ++iter) {
+      if (!(os << *iter)) {
+        return os;
+      }
     }
     return os;
   }
@@ -198,20 +245,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_skip_charset {
   template <typename OCH, typename OTCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY friend std::basic_istream<OCH, OTCTT> &operator>>(std::basic_istream<OCH, OTCTT> &is,
                                                                                     self_t &self) {
-    uint32_t sz = 0;
-    self.skip_code_.clear();
-    if (!try_read_varint(is, sz)) {
-      is.setstate(std::ios_base::failbit);
-      return is;
-    }
-    for (uint32_t i = 0; i < sz; ++i) {
-      CH c(static_cast<char>(0));
-      if (is >> c) {
-        self.skip_code_.insert(c);
-      } else {
-        break;
-      }
-    }
+    self.load(is, kDefaultMaxSkipChars);
     return is;
   }
 
@@ -219,12 +253,50 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_skip_charset {
   std::set<CH> skip_code_;
 };
 
+template <typename OCH, typename OTCTT, typename CH, size_t CHSZ>
+ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load_skip_charset(std::basic_istream<OCH, OTCTT> &is,
+                                                       actrie_skip_charset<CH, CHSZ> &self, uint32_t max_entries) {
+  return self.load(is, max_entries);
+}
+
+template <typename OCH, typename OTCTT, typename TSkipSet>
+ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load_skip_charset(std::basic_istream<OCH, OTCTT> &is, TSkipSet &self, uint32_t) {
+  static_assert(1 == sizeof(OCH), "AC serialization requires a byte stream");
+  return static_cast<bool>(is >> self);
+}
+
 template <typename CH>
 size_t ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_get_length(const CH &c) {
   return sizeof(c);
 }
 
 inline size_t actrie_get_length(const utf8_char_t &c) { return c.length(); }
+
+template <typename CH>
+struct ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_char_loader {
+  static CH load(const char *input, size_t remaining, bool nocase) noexcept {
+    if (nullptr == input || 0 == remaining) {
+      return CH(static_cast<char>(0));
+    }
+    char byte = nocase ? ATFRAMEWORK_UTILS_NAMESPACE_ID::string::tolower(*input) : *input;
+    return static_cast<CH>(byte);
+  }
+};
+
+template <>
+struct ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_char_loader<utf8_char_t> {
+  static utf8_char_t load(const char *input, size_t remaining, bool nocase) noexcept {
+    if (nullptr == input || 0 == remaining) {
+      return utf8_char_t(static_cast<char>(0));
+    }
+    unsigned char lead = static_cast<unsigned char>(*input);
+    if (0 == (lead & 0x80U)) {
+      char byte = nocase ? ATFRAMEWORK_UTILS_NAMESPACE_ID::string::tolower(*input) : *input;
+      return utf8_char_t(byte);
+    }
+    return utf8_char_t(input, remaining);
+  }
+};
 
 template <typename CH = char>
 class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
@@ -324,6 +396,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
    * @param failed_idx 失败节点ID
    */
   static ptr_type create(storage_t &storage, uint32_t failed_idx = 0) {
+    if (storage.size() > static_cast<size_t>(kMaxVarintValue)) {
+      return ptr_type();
+    }
 #include "config/compiler/internal/stl_compact_prefix.h.inc"  // NOLINT: build/include
     ptr_type ret = std::make_shared<self_t>(protect_constructor_helper(), storage, failed_idx);
 #include "config/compiler/internal/stl_compact_suffix.h.inc"  // NOLINT: build/include
@@ -338,23 +413,31 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
 
   template <typename TC, typename TCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY void dump(std::basic_ostream<TC, TCTT> &os) const {
-    write_varint(os, idx_);
-    write_varint(os, failed_);
-    write_varint(os, matched_string_ ? static_cast<uint32_t>(matched_string_->size()) : 0U);
+    static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
+    if (!try_write_varint(os, idx_) || !try_write_varint(os, failed_) ||
+        !try_write_varint(os, matched_string_ ? matched_string_->size() : size_t{0})) {
+      return;
+    }
     if (matched_string_) {
-      os.write(matched_string_->data(), static_cast<std::streamsize>(matched_string_->size()));
+      if (!os.write(matched_string_->data(), static_cast<std::streamsize>(matched_string_->size()))) {
+        return;
+      }
     }
 
-    write_varint(os, static_cast<uint32_t>(next_.size()));
+    if (!try_write_varint(os, next_.size())) {
+      return;
+    }
     using iter_type = typename std::map<char_t, uint32_t>::const_iterator;
     for (iter_type iter = next_.begin(); iter != next_.end(); ++iter) {
-      os << iter->first;
-      write_varint(os, iter->second);
+      if (!(os << iter->first) || !try_write_varint(os, iter->second)) {
+        return;
+      }
     }
   }
 
   template <typename TC, typename TCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load(std::basic_istream<TC, TCTT> &is, uint32_t &remaining_edges) {
+    static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
     if (!try_read_varint(is, idx_) || !try_read_varint(is, failed_)) {
       return false;
     }
@@ -479,11 +562,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
       const self_t *terminal = storage.front().get();
       const string_t &keyword = *node->matched_string_;
       for (size_t offset = 0; offset < keyword.size();) {
-        char byte = keyword.at(offset);
-        if (nocase) {
-          byte = ATFRAMEWORK_UTILS_NAMESPACE_ID::string::tolower(byte);
-        }
-        char_t character(byte);
+        char_t character = actrie_char_loader<char_t>::load(keyword.data() + offset, keyword.size() - offset, nocase);
         auto edge = terminal->next_.find(character);
         if (edge == terminal->next_.end()) {
           return false;
@@ -645,12 +724,15 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
     auto keyword = std::make_shared<const string_t>(original);
     self_t *node = this;
     while (remaining > 0) {
-      char_t character(*input);
+      char_t character = actrie_char_loader<char_t>::load(input, remaining, false);
       size_t consumed = (std::min)(actrie_get_length(character), remaining);
       assert(consumed > 0);
       auto edge = node->next_.find(character);
       if (edge == node->next_.end()) {
         auto child = create(storage);
+        if (!child) {
+          return;
+        }
         bool linked = false;
         auto discard_unlinked = gsl::finally([&] {
           if (!linked) {
@@ -685,7 +767,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
     };
     const self_t *node = this;
     while (!node->is_leaf() && remaining > 0) {
-      char_t character(*input);
+      char_t character = actrie_char_loader<char_t>::load(input, remaining, false);
       size_t consumed = (std::min)(actrie_get_length(character), remaining);
       assert(consumed > 0);
       auto edge = node->next_.find(character);
@@ -701,7 +783,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
           return remaining;
         }
         node = storage.at(node->failed_).get();
-        if (0 == node->failed_) {
+        if (0 == node->get_idx()) {
           return remaining;
         }
         continue;
@@ -755,6 +837,8 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
   struct load_options {
     size_t max_file_bytes = 64U << 20U;
     uint32_t max_nodes = 1U << 20U;
+    // Bound dynamic skip-charset entries for multi-byte char_t (ignored by fixed 32-byte 1-byte bitset).
+    uint32_t max_skip_chars = detail::kDefaultMaxSkipChars;
   };
 
  private:
@@ -768,26 +852,34 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
    */
   skip_set_t skip_charset_;
 
-  bool is_inited_;
+  std::atomic<bool> is_inited_;
   bool is_no_case_;
+  mutable std::mutex init_mutex_;
 
   /**
    * 初始化字典树的失败指针
    */
   void init() {
-    if (is_inited_) {
+    if (is_inited_.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    std::lock_guard<std::mutex> lock(init_mutex_);
+    if (is_inited_.load(std::memory_order_relaxed)) {
       return;
     }
 
     storage_.front()->init_failed(storage_);
 
-    is_inited_ = true;
+    is_inited_.store(true, std::memory_order_release);
   }
 
  public:
   ac_automation() : is_inited_(false), is_no_case_(false) { trie_type::create(storage_); }
   ac_automation(const ac_automation &other)
-      : skip_charset_(other.skip_charset_), is_inited_(other.is_inited_), is_no_case_(other.is_no_case_) {
+      : skip_charset_(other.skip_charset_), is_inited_(false), is_no_case_(other.is_no_case_) {
+    std::lock_guard<std::mutex> lock(other.init_mutex_);
+    is_inited_.store(other.is_inited_.load(std::memory_order_acquire), std::memory_order_relaxed);
     storage_.reserve(other.storage_.size());
     for (const auto &node : other.storage_) {
       storage_.push_back(std::make_shared<trie_type>(*node));
@@ -797,9 +889,10 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
   ac_automation &operator=(const ac_automation &other) {
     if (this != &other) {
       ac_automation copy(other);
+      std::lock_guard<std::mutex> lock(init_mutex_);
       skip_charset_ = std::move(copy.skip_charset_);
       storage_.swap(copy.storage_);
-      is_inited_ = copy.is_inited_;
+      is_inited_.store(copy.is_inited_.load(std::memory_order_relaxed), std::memory_order_release);
       is_no_case_ = copy.is_no_case_;
     }
     return *this;
@@ -811,7 +904,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
    * @brief 获取是否已经初始化过（已建立索引）
    * @return 是否已初始化过
    */
-  inline bool is_inited() const { return is_inited_; }
+  inline bool is_inited() const { return is_inited_.load(std::memory_order_acquire); }
 
   /**
    * 增加关键字
@@ -822,7 +915,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
       return;
     }
 
-    is_inited_ = false;
+    is_inited_.store(false, std::memory_order_release);
 
     if (is_no_case_) {
       string_t res = keyword;
@@ -887,7 +980,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
     storage_t empty_storage;
     trie_type::create(empty_storage);
     storage_.swap(empty_storage);
-    is_inited_ = false;
+    is_inited_.store(false, std::memory_order_release);
   }
 
   /**
@@ -976,7 +1069,13 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
    */
   template <typename TC, typename TCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY void dump(std::basic_ostream<TC, TCTT> &os) {
+    static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
     init();
+
+    if (storage_.size() > static_cast<size_t>(detail::kMaxVarintValue)) {
+      os.setstate(std::ios_base::failbit);
+      return;
+    }
 
     os << "ACAUTOMATION " << sizeof(char_t) << "\r\n";
     if (is_nocase()) {
@@ -987,9 +1086,15 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
 
     // skip datas
     os << skip_charset_;
+    if (!os) {
+      return;
+    }
 
     for (const auto &node : storage_) {
       node->dump(os);
+      if (!os) {
+        return;
+      }
     }
   }
 
@@ -1003,6 +1108,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
   template <typename TC, typename TCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load(std::basic_istream<TC, TCTT> &input,
                                             const load_options &options = load_options{}) {
+    static_assert(1 == sizeof(TC), "AC serialization requires a byte stream");
     if (!input || nullptr == input.rdbuf()) {
       return false;
     }
@@ -1010,14 +1116,14 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
     std::basic_istream<TC, TCTT> stream(&buffer);
     stream.imbue(input.getloc());
     stream.flags(input.flags());
-    bool loaded = load_impl(stream, options.max_nodes);
+    bool loaded = load_impl(stream, options);
     input.setstate(stream.rdstate());
     return loaded;
   }
 
  private:
   template <typename TC, typename TCTT>
-  bool load_impl(std::basic_istream<TC, TCTT> &is, uint32_t max_nodes) {
+  bool load_impl(std::basic_istream<TC, TCTT> &is, const load_options &options) {
     auto read_header_line = [&is](string_t &text) {
       constexpr size_t kMaxHeaderLine = 64;
       text.clear();
@@ -1093,7 +1199,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
       got_node_count = true;
     }
     // 合法自动机至少包含根节点 0，且 write_varint 最大仅支持 < 2^30 的索引
-    if (!got_node_count || 0 == node_count || node_count > max_nodes || node_count >= (1U << 30U)) {
+    if (!got_node_count || 0 == node_count || node_count > options.max_nodes || node_count > detail::kMaxVarintValue) {
       return false;
     }
 
@@ -1102,9 +1208,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
       return false;
     }
 
-    // skip 字符集位图（1 字节类型为 32 字节原始数据）
+    // skip 字符集位图（1 字节类型为 32 字节原始数据，多字节类型受 max_skip_chars 上限保护）
     skip_set_t new_skip_charset;
-    if (!(is >> new_skip_charset)) {
+    if (!detail::load_skip_charset(is, new_skip_charset, options.max_skip_chars)) {
       return false;
     }
 
@@ -1128,7 +1234,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
     skip_charset_ = std::move(new_skip_charset);
     storage_.swap(new_storage);
     is_no_case_ = new_no_case;
-    is_inited_ = true;
+    is_inited_.store(true, std::memory_order_release);
     return true;
   }
 };

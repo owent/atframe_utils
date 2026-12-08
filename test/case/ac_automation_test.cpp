@@ -1,12 +1,15 @@
 // Copyright 2026 atframework
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "common/file_system.h"
 #include "frame/test_macros.h"
@@ -548,4 +551,151 @@ CASE_TEST(ac_automation, load_rejects_malformed_and_truncated_input) {
   CASE_EXPECT_TRUE(target.load(empty_dump));
   CASE_EXPECT_TRUE(target.is_inited());
   CASE_EXPECT_EQ(0, target.match("keepme").size());
+}
+
+CASE_TEST(ac_automation, utf8_multibyte_does_not_alias_ascii) {
+  atfw::util::string::ac_automation<atfw::util::string::utf8_char_t> actree;
+  actree.insert_keyword(U8_LITERALS("艹"));
+  actree.insert_keyword(U8_LITERALS("测试脏字"));
+
+  // UTF-8 bytes of "艹" (0xE8 0x89 0xB9) masked with 0x7F become "h\t9"; pure ASCII must not match.
+  CASE_EXPECT_EQ(0, actree.match("h\t9").size());
+
+  std::stringstream dot;
+  actree.dump_dot(dot);
+  CASE_EXPECT_NE(std::string::npos, dot.str().find(std::string("label=\"") + U8_LITERALS("艹") + "\""));
+
+  auto matches = actree.match(std::string("prefix") + U8_LITERALS("艹") + "suffix");
+  CASE_EXPECT_EQ(1, matches.size());
+  if (!matches.empty()) {
+    CASE_EXPECT_EQ(6, matches[0].start);
+    CASE_EXPECT_EQ(std::strlen(U8_LITERALS("艹")), matches[0].length);
+    CASE_EXPECT_EQ(std::string(U8_LITERALS("艹")), *matches[0].keyword);
+  }
+
+  // Truncated trailing UTF-8 lead bytes in input must never read past end of buffer.
+  std::string truncated_tail = "abc";
+  truncated_tail.push_back(static_cast<char>(0xF0));
+  CASE_EXPECT_EQ(0, actree.match(truncated_tail).size());
+
+  std::string truncated_prefix;
+  truncated_prefix.push_back(static_cast<char>(0xE8));
+  truncated_prefix.push_back(static_cast<char>(0x89));
+  CASE_EXPECT_EQ(0, actree.match(truncated_prefix).size());
+
+  // Mixed ASCII + UTF-8 nocase matching and dump/load roundtrip.
+  atfw::util::string::ac_automation<atfw::util::string::utf8_char_t> nocase_tree;
+  nocase_tree.set_nocase(true);
+  nocase_tree.insert_keyword(std::string("Test") + U8_LITERALS("艹") + "AbC");
+  std::stringstream dumped(std::ios::in | std::ios::out | std::ios::binary);
+  nocase_tree.dump(dumped);
+  CASE_EXPECT_TRUE(static_cast<bool>(dumped));
+
+  atfw::util::string::ac_automation<atfw::util::string::utf8_char_t> restored;
+  CASE_EXPECT_TRUE(restored.load(dumped));
+  auto mixed_matches = restored.match(std::string("xxtest") + U8_LITERALS("艹") + "abcyy");
+  CASE_EXPECT_EQ(1, mixed_matches.size());
+  if (!mixed_matches.empty()) {
+    CASE_EXPECT_EQ(2, mixed_matches[0].start);
+    CASE_EXPECT_EQ(std::string("Test") + U8_LITERALS("艹") + "AbC", *mixed_matches[0].keyword);
+  }
+}
+
+CASE_TEST(ac_automation, load_enforces_skip_charset_limit_for_utf8) {
+  using utf8_ac_t = atfw::util::string::ac_automation<atfw::util::string::utf8_char_t>;
+  utf8_ac_t origin;
+  origin.insert_keyword(U8_LITERALS("测试脏字"));
+  origin.set_skip(' ');
+  origin.set_skip('\t');
+  origin.set_skip('\r');
+  origin.set_skip('\n');
+  origin.set_skip(atfw::util::string::utf8_char_t(U8_LITERALS("，")));
+
+  std::stringstream dumped(std::ios::in | std::ios::out | std::ios::binary);
+  origin.dump(dumped);
+  const std::string bytes = dumped.str();
+
+  utf8_ac_t target;
+  target.insert_keyword("keep");
+
+  utf8_ac_t::load_options tight_options;
+  tight_options.max_skip_chars = 4;
+  std::stringstream rejected(bytes, std::ios::in | std::ios::binary);
+  CASE_EXPECT_FALSE(target.load(rejected, tight_options));
+  CASE_EXPECT_EQ(1, target.match("keep").size());
+
+  utf8_ac_t::load_options exact_options;
+  exact_options.max_skip_chars = 5;
+  std::stringstream accepted(bytes, std::ios::in | std::ios::binary);
+  CASE_EXPECT_TRUE(target.load(accepted, exact_options));
+  CASE_EXPECT_EQ(0, target.match("keep").size());
+  auto matches = target.match(std::string(U8_LITERALS("测")) + U8_LITERALS("，") + U8_LITERALS("试脏字"));
+  CASE_EXPECT_EQ(1, matches.size());
+}
+
+CASE_TEST(ac_automation, depth_one_failure_link_matches_overlapping_suffix) {
+  atfw::util::string::ac_automation<> actree;
+  actree.insert_keyword("abc");
+  actree.insert_keyword("bd");
+
+  auto matches = actree.match("abd");
+  CASE_EXPECT_EQ(1, matches.size());
+  if (!matches.empty()) {
+    CASE_EXPECT_EQ(1, matches[0].start);
+    CASE_EXPECT_EQ(2, matches[0].length);
+    CASE_EXPECT_EQ(std::string("bd"), *matches[0].keyword);
+  }
+
+  actree.set_skip(' ');
+  auto skipped = actree.match("a bd");
+  CASE_EXPECT_EQ(1, skipped.size());
+  if (!skipped.empty()) {
+    CASE_EXPECT_EQ(2, skipped[0].start);
+    CASE_EXPECT_EQ(2, skipped[0].length);
+    CASE_EXPECT_EQ(std::string("bd"), *skipped[0].keyword);
+  }
+}
+
+CASE_TEST(ac_automation, concurrent_match_initializes_safely) {
+  atfw::util::string::ac_automation<> actree;
+  actree.insert_keyword("alpha");
+  actree.insert_keyword("beta");
+  actree.insert_keyword("gamma");
+  CASE_EXPECT_FALSE(actree.is_inited());
+
+  constexpr int kThreadCount = 4;
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::atomic<int> passed{0};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreadCount);
+  for (int i = 0; i < kThreadCount; ++i) {
+    workers.emplace_back([&] {
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      auto matches = actree.match("xx alpha yy beta zz gamma");
+      if (3 == matches.size() && *matches[0].keyword == "alpha" && *matches[1].keyword == "beta" &&
+          *matches[2].keyword == "gamma") {
+        passed.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kThreadCount) {
+    std::this_thread::yield();
+  }
+  go.store(true, std::memory_order_release);
+  for (auto &worker : workers) {
+    worker.join();
+  }
+  CASE_EXPECT_TRUE(actree.is_inited());
+  CASE_EXPECT_EQ(kThreadCount, passed.load(std::memory_order_relaxed));
+}
+
+CASE_TEST(ac_automation, varint_overflow_sets_stream_failbit) {
+  std::stringstream out(std::ios::in | std::ios::out | std::ios::binary);
+  CASE_EXPECT_FALSE(atfw::util::string::detail::try_write_varint(out, size_t{1} << 30U));
+  CASE_EXPECT_TRUE(out.fail());
+  CASE_EXPECT_TRUE(out.str().empty());
 }

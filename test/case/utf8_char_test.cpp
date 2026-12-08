@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <string>
 
 #include "frame/test_macros.h"
@@ -55,4 +56,52 @@ CASE_TEST(utf8, equal) {
 CASE_TEST(utf8, string_length) {
   CASE_EXPECT_EQ(2, atfw::util::string::utf8_char_t::utf8_string_length(U8_LITERALS("欧o")));
   CASE_EXPECT_EQ(0, atfw::util::string::utf8_char_t::utf8_string_length(""));
+}
+
+CASE_TEST(utf8, bounded_and_truncated_input) {
+  // Single-char constructor must zero-initialize trailing storage bytes.
+  atfw::util::string::utf8_char_t ascii('A');
+  CASE_EXPECT_EQ(1, ascii.length());
+  CASE_EXPECT_EQ('A', ascii[0]);
+  for (size_t i = 1; i < sizeof(ascii.data); ++i) {
+    CASE_EXPECT_EQ(0, ascii[i]);
+  }
+
+  // Heap-allocated 1-byte and 2-byte truncated UTF-8 lead buffers: must never read past end.
+  std::string truncated_one(1, static_cast<char>(0xF0));
+  atfw::util::string::utf8_char_t from_string(truncated_one);
+  CASE_EXPECT_EQ(4, from_string.length());
+  CASE_EXPECT_EQ(static_cast<char>(0xF0), from_string[0]);
+  for (size_t i = 1; i < sizeof(from_string.data); ++i) {
+    CASE_EXPECT_EQ(0, from_string[i]);
+  }
+
+  std::string truncated_two;
+  truncated_two.push_back(static_cast<char>(0xF0));
+  truncated_two.push_back(static_cast<char>(0x9F));
+  atfw::util::string::utf8_char_t from_bounded(truncated_two.data(), truncated_two.size());
+  CASE_EXPECT_EQ(4, from_bounded.length());
+  CASE_EXPECT_EQ(static_cast<char>(0xF0), from_bounded[0]);
+  CASE_EXPECT_EQ(static_cast<char>(0x9F), from_bounded[1]);
+  CASE_EXPECT_EQ(0, from_bounded[2]);
+  CASE_EXPECT_EQ(0, from_bounded[3]);
+
+  const char cstr_truncated[2] = {static_cast<char>(0xE4), '\0'};
+  atfw::util::string::utf8_char_t from_cstr(cstr_truncated);
+  CASE_EXPECT_EQ(3, from_cstr.length());
+  CASE_EXPECT_EQ(static_cast<char>(0xE4), from_cstr[0]);
+  CASE_EXPECT_EQ(0, from_cstr[1]);
+  CASE_EXPECT_EQ(0, from_cstr[2]);
+
+  // Byte-stream roundtrip for multibyte UTF-8 and clean failure on truncated stream.
+  atfw::util::string::utf8_char_t origin(U8_LITERALS("欧"));
+  std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+  ss << origin;
+  atfw::util::string::utf8_char_t restored(static_cast<char>(0));
+  CASE_EXPECT_TRUE(static_cast<bool>(ss >> restored));
+  CASE_EXPECT_TRUE(origin == restored);
+
+  std::stringstream short_stream(truncated_two, std::ios::in | std::ios::binary);
+  atfw::util::string::utf8_char_t partial(static_cast<char>(0));
+  CASE_EXPECT_FALSE(static_cast<bool>(short_stream >> partial));
 }
