@@ -2,6 +2,9 @@
 
 #include <stdint.h>
 
+#include <sstream>
+#include <string>
+
 #include "frame/test_macros.h"
 
 #include "config/compiler_features.h"
@@ -315,4 +318,29 @@ CASE_TEST(ini_loader, ini_value_duration_direct) {
   dur = val.as_duration(0);
   CASE_EXPECT_EQ(1, dur.sec);
   CASE_EXPECT_EQ(0, dur.nsec);
+}
+
+CASE_TEST(ini_loader, escaped_non_ascii_and_hex) {
+  std::string content = "k1 = \"a\\n\\t\\\\\\\"";
+  content.push_back('\\');
+  content.push_back(static_cast<char>(0xD5));  // Negative signed char (-43) after backslash.
+  content += "b\"\n";
+  content += "k2 = 0x1a";
+  content.push_back(static_cast<char>(0xFF));  // Non-ASCII byte terminating hex integer parse.
+  content += "\n";
+
+  atfw::util::config::ini_loader loader;
+  std::istringstream in(content);
+  CASE_EXPECT_EQ(0, loader.load_stream(in));
+
+  std::string k1;
+  loader.dump_to("k1", k1);
+  std::string expected_k1 = "a\n\t\\\"";
+  expected_k1.push_back('\0');
+  expected_k1 += "b";
+  CASE_EXPECT_EQ(expected_k1, k1);
+
+  int k2 = 0;
+  loader.dump_to("k2", k2);
+  CASE_EXPECT_EQ(0x1a, k2);
 }

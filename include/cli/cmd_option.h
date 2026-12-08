@@ -230,6 +230,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY cmd_option_bind : public binder::cmd_optio
     init_char_set();
 
     val.clear();
+    if (nullptr == begin_str) {
+      return begin_str;
+    }
     char flag;  // 字符串开闭字符
 
     // 去除分隔符前缀
@@ -256,7 +259,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY cmd_option_bind : public binder::cmd_optio
           ++begin_str;
         }
 
-        ++begin_str;
+        if (*begin_str) {
+          ++begin_str;
+        }
         break;  // 字符串结束后参数结束
       }
     }
@@ -275,6 +280,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY cmd_option_bind : public binder::cmd_optio
     init_char_set();
 
     std::vector<std::string> ret;
+    if (nullptr == begin_str) {
+      return ret;
+    }
     for (const char *begin_ptr = begin_str; (*begin_ptr);) {
       std::string cmd_content;
       // 去除命令分隔符前缀
@@ -294,33 +302,34 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY cmd_option_bind : public binder::cmd_optio
 
  private:
   static void init_char_set() {
-    // 如果已初始化则跳过
-    if (map_value_[(uc_t)' '] & SPLITCHAR) return;
+    static const bool initialized = []() {
+      // 分隔符
+      map_value_[(uc_t)' '] = map_value_[(uc_t)'\t'] = map_value_[(uc_t)'\r'] = map_value_[(uc_t)'\n'] = SPLITCHAR;
+      // 字符串开闭符
+      map_value_[(uc_t)'\''] = map_value_[(uc_t)'\"'] = STRINGSYM;
+      // 转义标记符
+      map_value_[(uc_t)'\\'] = TRANSLATE;
+      // 指令分隔符
+      map_value_[(uc_t)' '] |= static_cast<short>(CMDSPLIT);
+      map_value_[(uc_t)','] = map_value_[(uc_t)';'] = CMDSPLIT;
 
-    // 分隔符
-    map_value_[(uc_t)' '] = map_value_[(uc_t)'\t'] = map_value_[(uc_t)'\r'] = map_value_[(uc_t)'\n'] = SPLITCHAR;
-    // 字符串开闭符
-    map_value_[(uc_t)'\''] = map_value_[(uc_t)'\"'] = STRINGSYM;
-    // 转义标记符
-    map_value_[(uc_t)'\\'] = TRANSLATE;
-    // 指令分隔符
-    map_value_[(uc_t)' '] |= static_cast<short>(CMDSPLIT);
-    map_value_[(uc_t)','] = map_value_[(uc_t)';'] = CMDSPLIT;
+      // 转义字符设置
+      for (int i = 0; i < 256; ++i) trans_value_[i] = static_cast<char>(i & 0xff);
 
-    // 转义字符设置
-    for (int i = 0; i < 256; ++i) trans_value_[i] = static_cast<char>(i & 0xff);
-
-    trans_value_[(uc_t)'0'] = '\0';
-    trans_value_[(uc_t)'a'] = '\a';
-    trans_value_[(uc_t)'b'] = '\b';
-    trans_value_[(uc_t)'f'] = '\f';
-    trans_value_[(uc_t)'r'] = '\r';
-    trans_value_[(uc_t)'n'] = '\n';
-    trans_value_[(uc_t)'t'] = '\t';
-    trans_value_[(uc_t)'v'] = '\v';
-    trans_value_[(uc_t)'\\'] = '\\';
-    trans_value_[(uc_t)'\''] = '\'';
-    trans_value_[(uc_t)'\"'] = '\"';
+      trans_value_[(uc_t)'0'] = '\0';
+      trans_value_[(uc_t)'a'] = '\a';
+      trans_value_[(uc_t)'b'] = '\b';
+      trans_value_[(uc_t)'f'] = '\f';
+      trans_value_[(uc_t)'r'] = '\r';
+      trans_value_[(uc_t)'n'] = '\n';
+      trans_value_[(uc_t)'t'] = '\t';
+      trans_value_[(uc_t)'v'] = '\v';
+      trans_value_[(uc_t)'\\'] = '\\';
+      trans_value_[(uc_t)'\''] = '\'';
+      trans_value_[(uc_t)'\"'] = '\"';
+      return true;
+    }();
+    (void)initialized;
   }
 
   /**
@@ -480,7 +489,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY cmd_option_bind : public binder::cmd_optio
     std::string seg;
 
     // 分离指令
-    while (*cmd_content) {
+    while (nullptr != cmd_content && *cmd_content) {
       cmd_content = get_segment(cmd_content, seg);
       cmds.add(seg.c_str());
     }
@@ -658,4 +667,3 @@ ATFRAMEWORK_UTILS_NAMESPACE_END
 #include <config/compiler/template_suffix.h>
 
 #endif /* CMDOPTION_H_ */
-

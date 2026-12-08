@@ -5,6 +5,7 @@
 #include "config/ini_loader.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
@@ -56,8 +57,7 @@ struct section {
 
 // string
 struct string {
-  static char _convert_map[1 << (sizeof(char) * 8)];
-  void init_conver_map();
+  static const char *get_convert_map();
 
   std::string _value;
 
@@ -132,7 +132,7 @@ T str2int(const_cstring str, const_cstring *left = nullptr) {
   size_t i;
   if ('0' == str[0] && 'x' == str[1]) {  // hex
     for (i = 2; str[i]; ++i) {
-      char c = static_cast<char>(::tolower(str[i]));
+      char c = detail::tolower(str[i]);
       if (c >= '0' && c <= '9') {
         out = static_cast<T>(out << 4);
         out = static_cast<T>(out + static_cast<T>(c - '0'));
@@ -570,24 +570,23 @@ const char *section::parse(const char *begin, const char *end) {
 }
 
 // string
-char string::_convert_map[1 << (sizeof(char) * 8)] = {0};
-
-void string::init_conver_map() {
-  if (_convert_map[(int)'0']) {
-    return;
-  }
-
-  _convert_map[(int)'0'] = '\0';
-  _convert_map[(int)'a'] = '\a';
-  _convert_map[(int)'b'] = '\b';
-  _convert_map[(int)'f'] = '\f';
-  _convert_map[(int)'r'] = '\r';
-  _convert_map[(int)'n'] = '\n';
-  _convert_map[(int)'t'] = '\t';
-  _convert_map[(int)'v'] = '\v';
-  _convert_map[(int)'\\'] = '\\';
-  _convert_map[(int)'\''] = '\'';
-  _convert_map[(int)'\"'] = '\"';
+const char *string::get_convert_map() {
+  static const std::array<char, 1 << (sizeof(char) * 8)> convert_map = []() {
+    std::array<char, 1 << (sizeof(char) * 8)> table{};
+    table[static_cast<unsigned char>('0')] = '\0';
+    table[static_cast<unsigned char>('a')] = '\a';
+    table[static_cast<unsigned char>('b')] = '\b';
+    table[static_cast<unsigned char>('f')] = '\f';
+    table[static_cast<unsigned char>('r')] = '\r';
+    table[static_cast<unsigned char>('n')] = '\n';
+    table[static_cast<unsigned char>('t')] = '\t';
+    table[static_cast<unsigned char>('v')] = '\v';
+    table[static_cast<unsigned char>('\\')] = '\\';
+    table[static_cast<unsigned char>('\'')] = '\'';
+    table[static_cast<unsigned char>('\"')] = '\"';
+    return table;
+  }();
+  return convert_map.data();
 }
 
 bool string::test(const char *begin, const char *end) { return begin < end && ((*begin) == '\'' || (*begin) == '\"'); }
@@ -597,7 +596,6 @@ const char *string::parse(const char *begin, const char *end, bool enable_conver
     return begin;
   }
 
-  init_conver_map();
   char quot = *(begin++);
 
   // 禁止转义字符串
@@ -613,11 +611,12 @@ const char *string::parse(const char *begin, const char *end, bool enable_conver
       ++begin;
     }
   } else {  // 允许转义的逻辑复杂一些
+    const char *convert_map = get_convert_map();
     while (begin < end && (*begin) != quot) {
       // 转义字符
       if ((*begin) == '\\' && begin + 1 < end) {
         ++begin;
-        _value += _convert_map[(int)*(begin++)];
+        _value += convert_map[static_cast<unsigned char>(*(begin++))];
         continue;
       }
 
@@ -922,4 +921,3 @@ ATFRAMEWORK_UTILS_API void ini_loader::dump_to(ATFRAMEWORK_UTILS_NAMESPACE_ID::n
 }
 }  // namespace config
 ATFRAMEWORK_UTILS_NAMESPACE_END
-
