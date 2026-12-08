@@ -144,8 +144,8 @@ Diagnostics:
 | LOG\_WRAPPER\_CHECK\_LUA=YES\|NO           | [default=YES] Enable checking for lua support                                       |
 | LOG\_WRAPPER\_ENABLE\_STACKTRACE=YES\|NO   | [default=YES] Enable stack trace for log system                                     |
 | ENABLE\_MIXEDINT\_MAGIC\_MASK=0-8          | [default=0] Set mixed int mask                                                      |
-| CRYPTO\_DISABLED=YES\|NO                   | [default=NO] Disable crypto and DH/ECDH support                                     |
-| CRYPTO\_USE\_OPENSSL=YES\|NO               | [default=NO] Using openssl for crypto and DH/ECDH support, and close auto detection |
-| CRYPTO\_USE\_MBEDTLS=YES\|NO               | [default=NO] Using mbedtls for crypto and DH/ECDH support, and close auto detection |
+| CRYPTO\_DISABLED=YES\|NO                   | [default=NO] Disable crypto and DH/ECDH/ML-KEM support                                     |
+| CRYPTO\_USE\_OPENSSL=YES\|NO               | [default=NO] Using openssl for crypto and DH/ECDH/ML-KEM support, and close auto detection |
+| CRYPTO\_USE\_MBEDTLS=YES\|NO               | [default=NO] Using mbedtls for crypto and DH/ECDH support, and close auto detection        |
 
 [cmake]: https://cmake.org/

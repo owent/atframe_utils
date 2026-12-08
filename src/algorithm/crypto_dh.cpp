@@ -12,6 +12,7 @@
       defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
 #    include <openssl/bio.h>
 #    include <openssl/bn.h>
+#    include <openssl/crypto.h>
 #    include <openssl/dh.h>
 #    include <openssl/ecdh.h>
 #    include <openssl/err.h>
@@ -21,6 +22,50 @@
         (!defined(LIBRESSL_VERSION_NUMBER) && defined(OPENSSL_VERSION_NUMBER) && \
          OPENSSL_VERSION_NUMBER >= 0x30000000L)
 #      define CRYPTO_USE_OPENSSL_WITH_OSSL_APIS 1
+#    endif
+
+#    if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) && defined(CRYPTO_USE_OPENSSL_WITH_OSSL_APIS)
+#      define CRYPTO_DH_HAS_OPENSSL_EVP_KEM 1
+#      if defined(__has_include)
+#        if __has_include(<openssl/ml_kem.h>)
+#          include <openssl/ml_kem.h>
+#        endif
+#      endif
+#    endif
+
+#    if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
+#      if defined(__has_include)
+#        if __has_include(<openssl/mlkem.h>)
+#          include <openssl/bytestring.h>
+#          include <openssl/curve25519.h>
+#          include <openssl/mlkem.h>
+#          if defined(MLKEM768_PUBLIC_KEY_BYTES) && defined(MLKEM768_CIPHERTEXT_BYTES)
+#            define CRYPTO_DH_HAS_BORINGSSL_MLKEM768 1
+#          endif
+#          if defined(MLKEM1024_PUBLIC_KEY_BYTES) && defined(MLKEM1024_CIPHERTEXT_BYTES)
+#            define CRYPTO_DH_HAS_BORINGSSL_MLKEM1024 1
+#          endif
+#          if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768) || defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+#            define CRYPTO_DH_HAS_BORINGSSL_MLKEM 1
+#          endif
+#        endif
+#      endif
+#    endif
+
+#    if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL)
+#      if defined(__has_include)
+#        if __has_include(<openssl/mlkem.h>)
+#          include <openssl/mlkem.h>
+#          if defined(MLKEM768_RANK) && defined(MLKEM1024_RANK)
+#            define CRYPTO_DH_HAS_LIBRESSL_MLKEM 1
+#          endif
+#        endif
+#      endif
+#    endif
+
+#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM) || defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM) || \
+        defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+#      define CRYPTO_DH_HAS_KEM_BACKEND 1
 #    endif
 
 #    if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL) ||                              \
@@ -53,7 +98,9 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -699,17 +746,51 @@ struct dh::dh_context_t {
     EVP_PKEY *openssl_dh_peer_key_;
     EVP_PKEY *openssl_ecdh_peer_key_;
   };
+  EVP_PKEY *openssl_kem_pkey_;
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  std::unique_ptr<struct MLKEM768_private_key> boringssl_mlkem768_priv_;
+#    endif
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  std::unique_ptr<struct MLKEM1024_private_key> boringssl_mlkem1024_priv_;
+#    endif
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  unsigned char boringssl_x25519_priv_[X25519_PRIVATE_KEY_LEN];
+  bool boringssl_has_x25519_priv_;
+#    endif
+#    if defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  MLKEM_private_key *libressl_kem_priv_;
+#    endif
+  std::vector<unsigned char> kem_self_public_key_;
+  std::vector<unsigned char> kem_peer_public_key_;
+  std::vector<unsigned char> kem_peer_ciphertext_;
+  std::vector<unsigned char> kem_shared_secret_;
 
-  dh_context_t() : openssl_pkey_ctx_(nullptr), openssl_dh_pkey_(nullptr), openssl_dh_peer_key_(nullptr) {}
+  dh_context_t()
+      : openssl_pkey_ctx_(nullptr),
+        openssl_dh_pkey_(nullptr),
+        openssl_dh_peer_key_(nullptr),
+        openssl_kem_pkey_(nullptr)
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+        ,
+        boringssl_x25519_priv_{},
+        boringssl_has_x25519_priv_(false)
+#    endif
+#    if defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+        ,
+        libressl_kem_priv_(nullptr)
+#    endif
+  {
+  }
 };
 
 struct dh::shared_context::dh_param_t {
   BIO *param;
   std::vector<unsigned char> param_buffer;
   int group_id;
+  int32_t kem_id;
   EVP_PKEY_CTX *keygen_ctx;
 
-  dh_param_t() : param(nullptr), group_id(0), keygen_ctx(nullptr) {}
+  dh_param_t() : param(nullptr), group_id(0), kem_id(0), keygen_ctx(nullptr) {}
 };
 
 struct dh::shared_context::random_engine_t {};
@@ -728,8 +809,9 @@ struct dh::dh_context_t {
 struct dh::shared_context::dh_param_t {
   std::string param;
   mbedtls_ecp_group_id group_id;
+  int32_t kem_id;
 
-  dh_param_t() : group_id(MBEDTLS_ECP_DP_NONE) {}
+  dh_param_t() : group_id(MBEDTLS_ECP_DP_NONE), kem_id(0) {}
 };
 
 struct dh::shared_context::random_engine_t {
@@ -1109,6 +1191,1145 @@ static EVP_PKEY *initialize_peer_pkey_by_group_id(int group_id, EVP_PKEY_CTX *ke
   return ret;
 }
 #  endif
+
+enum class kem_algorithm_id_t : int32_t {
+  kInvalid = 0,
+  kMlKem512 = 1,
+  kMlKem768 = 2,
+  kMlKem1024 = 3,
+  kX25519MlKem768 = 4,
+  kSecp256r1MlKem768 = 5,
+  kSecp384r1MlKem1024 = 6,
+};
+
+enum class ml_kem_param_set_t : uint16_t {
+#  ifdef OSSL_ML_KEM_512_BITS
+  kMlKem512 = OSSL_ML_KEM_512_BITS,
+#  else
+  kMlKem512 = 512,
+#  endif
+#  ifdef OSSL_ML_KEM_768_BITS
+  kMlKem768 = OSSL_ML_KEM_768_BITS,
+#  else
+  kMlKem768 = 768,
+#  endif
+#  ifdef OSSL_ML_KEM_1024_BITS
+  kMlKem1024 = OSSL_ML_KEM_1024_BITS,
+#  else
+  kMlKem1024 = 1024,
+#  endif
+};
+
+// NIST FIPS 203 ML-KEM sizes (prefer upstream OpenSSL 3.5+ / BoringSSL macros when available).
+#  if defined(OSSL_ML_KEM_SHARED_SECRET_BYTES)
+static constexpr size_t kMlKemSharedSecretSize = OSSL_ML_KEM_SHARED_SECRET_BYTES;
+#  elif defined(MLKEM_SHARED_SECRET_BYTES)
+static constexpr size_t kMlKemSharedSecretSize = MLKEM_SHARED_SECRET_BYTES;
+#  else
+static constexpr size_t kMlKemSharedSecretSize = 32;
+#  endif
+
+#  if defined(OSSL_ML_KEM_512_PUBLIC_KEY_BYTES)
+static constexpr size_t kMlKem512PublicKeySize = OSSL_ML_KEM_512_PUBLIC_KEY_BYTES;
+#  else
+static constexpr size_t kMlKem512PublicKeySize = 800;
+#  endif
+#  if defined(OSSL_ML_KEM_512_CIPHERTEXT_BYTES)
+static constexpr size_t kMlKem512CiphertextSize = OSSL_ML_KEM_512_CIPHERTEXT_BYTES;
+#  else
+static constexpr size_t kMlKem512CiphertextSize = 768;
+#  endif
+
+#  if defined(OSSL_ML_KEM_768_PUBLIC_KEY_BYTES)
+static constexpr size_t kMlKem768PublicKeySize = OSSL_ML_KEM_768_PUBLIC_KEY_BYTES;
+#  elif defined(MLKEM768_PUBLIC_KEY_BYTES)
+static constexpr size_t kMlKem768PublicKeySize = MLKEM768_PUBLIC_KEY_BYTES;
+#  else
+static constexpr size_t kMlKem768PublicKeySize = 1184;
+#  endif
+#  if defined(OSSL_ML_KEM_768_CIPHERTEXT_BYTES)
+static constexpr size_t kMlKem768CiphertextSize = OSSL_ML_KEM_768_CIPHERTEXT_BYTES;
+#  elif defined(MLKEM768_CIPHERTEXT_BYTES)
+static constexpr size_t kMlKem768CiphertextSize = MLKEM768_CIPHERTEXT_BYTES;
+#  else
+static constexpr size_t kMlKem768CiphertextSize = 1088;
+#  endif
+
+#  if defined(OSSL_ML_KEM_1024_PUBLIC_KEY_BYTES)
+static constexpr size_t kMlKem1024PublicKeySize = OSSL_ML_KEM_1024_PUBLIC_KEY_BYTES;
+#  elif defined(MLKEM1024_PUBLIC_KEY_BYTES)
+static constexpr size_t kMlKem1024PublicKeySize = MLKEM1024_PUBLIC_KEY_BYTES;
+#  else
+static constexpr size_t kMlKem1024PublicKeySize = 1568;
+#  endif
+#  if defined(OSSL_ML_KEM_1024_CIPHERTEXT_BYTES)
+static constexpr size_t kMlKem1024CiphertextSize = OSSL_ML_KEM_1024_CIPHERTEXT_BYTES;
+#  elif defined(MLKEM1024_CIPHERTEXT_BYTES)
+static constexpr size_t kMlKem1024CiphertextSize = MLKEM1024_CIPHERTEXT_BYTES;
+#  else
+static constexpr size_t kMlKem1024CiphertextSize = 1568;
+#  endif
+
+// Classical ECDH component sizes for hybrid KEMs (RFC 7748 X25519; SEC 1 uncompressed point 0x04 || X || Y).
+#  if defined(X25519_PUBLIC_VALUE_LEN)
+static constexpr size_t kX25519PublicKeySize = X25519_PUBLIC_VALUE_LEN;
+#  else
+static constexpr size_t kX25519PublicKeySize = 32;
+#  endif
+#  if defined(X25519_SHARED_KEY_LEN)
+static constexpr size_t kX25519SharedSecretSize = X25519_SHARED_KEY_LEN;
+#  else
+static constexpr size_t kX25519SharedSecretSize = 32;
+#  endif
+static constexpr size_t kEcUncompressedPointPrefixSize = 1;
+static constexpr size_t kSecp256r1SharedSecretSize = 32;
+static constexpr size_t kSecp256r1PublicKeySize = kEcUncompressedPointPrefixSize + (2 * kSecp256r1SharedSecretSize);
+static constexpr size_t kSecp384r1SharedSecretSize = 48;
+static constexpr size_t kSecp384r1PublicKeySize = kEcUncompressedPointPrefixSize + (2 * kSecp384r1SharedSecretSize);
+
+// IANA TLS Supported Groups (NamedGroup) code points (RFC 10024 / IANA TLS Parameters).
+// crypto_dh.cpp only links against libcrypto, so we do not pull <openssl/ssl.h> for SSL_GROUP_*.
+static constexpr uint16_t kTlsGroupIdMlKem512 = 0x0200;
+static constexpr uint16_t kTlsGroupIdMlKem768 = 0x0201;
+static constexpr uint16_t kTlsGroupIdMlKem1024 = 0x0202;
+static constexpr uint16_t kTlsGroupIdSecp256r1MlKem768 = 0x11EB;
+static constexpr uint16_t kTlsGroupIdX25519MlKem768 = 0x11EC;
+static constexpr uint16_t kTlsGroupIdSecp384r1MlKem1024 = 0x11ED;
+
+// OpenSSL provider algorithm names for EVP_PKEY_CTX_new_from_name() (prefer <openssl/obj_mac.h> macros when defined).
+#  if defined(LN_ML_KEM_512)
+static constexpr const char *kOpenSslKemNameMlKem512 = LN_ML_KEM_512;
+#  else
+static constexpr const char *kOpenSslKemNameMlKem512 = "ML-KEM-512";
+#  endif
+#  if defined(LN_ML_KEM_768)
+static constexpr const char *kOpenSslKemNameMlKem768 = LN_ML_KEM_768;
+#  else
+static constexpr const char *kOpenSslKemNameMlKem768 = "ML-KEM-768";
+#  endif
+#  if defined(LN_ML_KEM_1024)
+static constexpr const char *kOpenSslKemNameMlKem1024 = LN_ML_KEM_1024;
+#  else
+static constexpr const char *kOpenSslKemNameMlKem1024 = "ML-KEM-1024";
+#  endif
+#  if defined(SN_X25519MLKEM768)
+static constexpr const char *kOpenSslKemNameX25519MlKem768 = SN_X25519MLKEM768;
+#  else
+static constexpr const char *kOpenSslKemNameX25519MlKem768 = "X25519MLKEM768";
+#  endif
+static constexpr const char *kOpenSslKemNameSecp256r1MlKem768 = "SecP256r1MLKEM768";
+static constexpr const char *kOpenSslKemNameSecp384r1MlKem1024 = "SecP384r1MLKEM1024";
+
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+// Framed KEM ServerKeyExchange header: [1B curve type][2B TLS NamedGroup ID][2B encapsulation key length].
+static constexpr size_t kKemHeaderCurveTypeSize = 1;
+static constexpr size_t kKemHeaderGroupIdSize = 2;
+static constexpr size_t kKemHeaderKeyLengthSize = 2;
+static constexpr size_t kKemServerKeyExchangeHeaderSize =
+    kKemHeaderCurveTypeSize + kKemHeaderGroupIdSize + kKemHeaderKeyLengthSize;
+#  endif
+
+#  if defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+static constexpr int libressl_mlkem_rank(ml_kem_param_set_t param_set) noexcept {
+  return (ml_kem_param_set_t::kMlKem768 == param_set)
+             ? MLKEM768_RANK
+             : ((ml_kem_param_set_t::kMlKem1024 == param_set) ? MLKEM1024_RANK : 0);
+}
+#  endif
+
+struct kem_aliases_t {
+  const char *a0 = nullptr;
+  const char *a1 = nullptr;
+  const char *a2 = nullptr;
+  const char *a3 = nullptr;
+};
+
+struct kem_algorithm_info_t {
+  const char *canonical_name;
+  const char *aliases[4];
+  const char *openssl_name;
+  size_t public_key_size;
+  size_t ciphertext_size;
+  size_t shared_secret_size;
+  size_t classical_public_size;
+  size_t classical_secret_size;
+  size_t pq_public_size;
+  size_t pq_ciphertext_size;
+  size_t pq_secret_size;
+  kem_algorithm_id_t id;
+  int classical_ec_nid;
+  uint16_t tls_group_id;
+  ml_kem_param_set_t pq_param_set;
+  bool classical_first;
+
+  constexpr kem_algorithm_info_t(kem_algorithm_id_t in_id, uint16_t in_tls_group_id, const char *in_canonical_name,
+                                 const kem_aliases_t &in_aliases, const char *in_openssl_name, int in_classical_ec_nid,
+                                 size_t in_classical_public_size, size_t in_classical_secret_size,
+                                 size_t in_pq_public_size, size_t in_pq_ciphertext_size, size_t in_pq_secret_size,
+                                 bool in_classical_first, ml_kem_param_set_t in_pq_param_set) noexcept
+      : canonical_name(in_canonical_name),
+        aliases{in_aliases.a0, in_aliases.a1, in_aliases.a2, in_aliases.a3},
+        openssl_name(in_openssl_name),
+        public_key_size(in_classical_public_size + in_pq_public_size),
+        ciphertext_size(in_classical_public_size + in_pq_ciphertext_size),
+        shared_secret_size(in_classical_secret_size + in_pq_secret_size),
+        classical_public_size(in_classical_public_size),
+        classical_secret_size(in_classical_secret_size),
+        pq_public_size(in_pq_public_size),
+        pq_ciphertext_size(in_pq_ciphertext_size),
+        pq_secret_size(in_pq_secret_size),
+        id(in_id),
+        classical_ec_nid(in_classical_ec_nid),
+        tls_group_id(in_tls_group_id),
+        pq_param_set(in_pq_param_set),
+        classical_first(in_classical_first) {}
+};
+
+// Ordered by default preference (balancing performance and security per RFC 10024 / NIST FIPS 203 / OpenSSL 3.5):
+// 1. Hybrid ML-KEM (classical ECDH + post-quantum ML-KEM defense-in-depth):
+//    - x25519mlkem768    : fastest hybrid, NIST Level 3 PQ + X25519 (industry default)
+//    - secp256r1mlkem768 : NIST P-256 + ML-KEM-768 (FIPS-aligned Level 3 hybrid)
+//    - secp384r1mlkem1024: NIST P-384 + ML-KEM-1024 (Level 5 / CNSA 2.0 hybrid)
+// 2. Pure ML-KEM (NIST FIPS 203):
+//    - ml-kem-768        : FIPS 203 recommended default parameter set (NIST Level 3)
+//    - ml-kem-1024       : NIST Level 5 / CNSA 2.0
+//    - ml-kem-512        : NIST Level 1 (placed last among KEMs to avoid trading security margin for speed)
+static constexpr const kem_algorithm_info_t supported_kem_algorithms[] = {
+    {kem_algorithm_id_t::kX25519MlKem768,
+     kTlsGroupIdX25519MlKem768,
+     "x25519mlkem768",
+     {"x25519-ml-kem-768", "x25519-mlkem768"},
+     kOpenSslKemNameX25519MlKem768,
+#  ifdef NID_X25519
+     NID_X25519,
+#  else
+     0,
+#  endif
+     kX25519PublicKeySize,
+     kX25519SharedSecretSize,
+     kMlKem768PublicKeySize,
+     kMlKem768CiphertextSize,
+     kMlKemSharedSecretSize,
+     false,
+     ml_kem_param_set_t::kMlKem768},
+    {kem_algorithm_id_t::kSecp256r1MlKem768,
+     kTlsGroupIdSecp256r1MlKem768,
+     "secp256r1mlkem768",
+     {"secp256r1-ml-kem-768", "secp256r1-mlkem768", "p-256-ml-kem-768", "p256mlkem768"},
+     kOpenSslKemNameSecp256r1MlKem768,
+#  ifdef NID_X9_62_prime256v1
+     NID_X9_62_prime256v1,
+#  else
+     0,
+#  endif
+     kSecp256r1PublicKeySize,
+     kSecp256r1SharedSecretSize,
+     kMlKem768PublicKeySize,
+     kMlKem768CiphertextSize,
+     kMlKemSharedSecretSize,
+     true,
+     ml_kem_param_set_t::kMlKem768},
+    {kem_algorithm_id_t::kSecp384r1MlKem1024,
+     kTlsGroupIdSecp384r1MlKem1024,
+     "secp384r1mlkem1024",
+     {"secp384r1-ml-kem-1024", "secp384r1-mlkem1024", "p-384-ml-kem-1024", "p384mlkem1024"},
+     kOpenSslKemNameSecp384r1MlKem1024,
+#  ifdef NID_secp384r1
+     NID_secp384r1,
+#  else
+     0,
+#  endif
+     kSecp384r1PublicKeySize,
+     kSecp384r1SharedSecretSize,
+     kMlKem1024PublicKeySize,
+     kMlKem1024CiphertextSize,
+     kMlKemSharedSecretSize,
+     true,
+     ml_kem_param_set_t::kMlKem1024},
+    {kem_algorithm_id_t::kMlKem768,
+     kTlsGroupIdMlKem768,
+     "ml-kem-768",
+     {"mlkem768"},
+     kOpenSslKemNameMlKem768,
+     0,
+     0,
+     0,
+     kMlKem768PublicKeySize,
+     kMlKem768CiphertextSize,
+     kMlKemSharedSecretSize,
+     false,
+     ml_kem_param_set_t::kMlKem768},
+    {kem_algorithm_id_t::kMlKem1024,
+     kTlsGroupIdMlKem1024,
+     "ml-kem-1024",
+     {"mlkem1024"},
+     kOpenSslKemNameMlKem1024,
+     0,
+     0,
+     0,
+     kMlKem1024PublicKeySize,
+     kMlKem1024CiphertextSize,
+     kMlKemSharedSecretSize,
+     false,
+     ml_kem_param_set_t::kMlKem1024},
+    {kem_algorithm_id_t::kMlKem512,
+     kTlsGroupIdMlKem512,
+     "ml-kem-512",
+     {"mlkem512"},
+     kOpenSslKemNameMlKem512,
+     0,
+     0,
+     0,
+     kMlKem512PublicKeySize,
+     kMlKem512CiphertextSize,
+     kMlKemSharedSecretSize,
+     false,
+     ml_kem_param_set_t::kMlKem512},
+};
+
+static const kem_algorithm_info_t *find_kem_by_name(const char *name, size_t name_size) {
+  if (nullptr == name || 0 == name_size) {
+    return nullptr;
+  }
+
+  for (size_t i = 0; i < sizeof(supported_kem_algorithms) / sizeof(supported_kem_algorithms[0]); ++i) {
+    const kem_algorithm_info_t &info = supported_kem_algorithms[i];
+    if (strlen(info.canonical_name) == name_size &&
+        0 == UTIL_STRFUNC_STRNCASE_CMP(name, info.canonical_name, name_size)) {
+      return &info;
+    }
+    for (size_t j = 0; j < sizeof(info.aliases) / sizeof(info.aliases[0]); ++j) {
+      if (nullptr != info.aliases[j] && strlen(info.aliases[j]) == name_size &&
+          0 == UTIL_STRFUNC_STRNCASE_CMP(name, info.aliases[j], name_size)) {
+        return &info;
+      }
+    }
+  }
+  return nullptr;
+}
+
+static const kem_algorithm_info_t *find_kem_by_id(int32_t kem_id) {
+  for (size_t i = 0; i < sizeof(supported_kem_algorithms) / sizeof(supported_kem_algorithms[0]); ++i) {
+    if (static_cast<int32_t>(supported_kem_algorithms[i].id) == kem_id) {
+      return &supported_kem_algorithms[i];
+    }
+  }
+  return nullptr;
+}
+
+static const kem_algorithm_info_t *find_kem_by_tls_group_id(uint16_t tls_group_id) {
+  for (size_t i = 0; i < sizeof(supported_kem_algorithms) / sizeof(supported_kem_algorithms[0]); ++i) {
+    if (supported_kem_algorithms[i].tls_group_id == tls_group_id) {
+      return &supported_kem_algorithms[i];
+    }
+  }
+  return nullptr;
+}
+
+#  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
+      defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
+static inline void secure_clear_vector(std::vector<unsigned char> &buffer) {
+  if (!buffer.empty()) {
+    OPENSSL_cleanse(buffer.data(), buffer.size());
+    buffer.clear();
+  }
+}
+
+static inline void clear_kem_context(dh::dh_context_t &context) {
+  reset(context.openssl_kem_pkey_);
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (context.boringssl_mlkem768_priv_) {
+    OPENSSL_cleanse(context.boringssl_mlkem768_priv_.get(), sizeof(struct MLKEM768_private_key));
+    context.boringssl_mlkem768_priv_.reset();
+  }
+#    endif
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (context.boringssl_mlkem1024_priv_) {
+    OPENSSL_cleanse(context.boringssl_mlkem1024_priv_.get(), sizeof(struct MLKEM1024_private_key));
+    context.boringssl_mlkem1024_priv_.reset();
+  }
+#    endif
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  OPENSSL_cleanse(context.boringssl_x25519_priv_, sizeof(context.boringssl_x25519_priv_));
+  context.boringssl_has_x25519_priv_ = false;
+#    endif
+#    if defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  if (nullptr != context.libressl_kem_priv_) {
+    MLKEM_private_key_free(context.libressl_kem_priv_);
+    context.libressl_kem_priv_ = nullptr;
+  }
+#    endif
+  secure_clear_vector(context.kem_self_public_key_);
+  secure_clear_vector(context.kem_peer_public_key_);
+  secure_clear_vector(context.kem_peer_ciphertext_);
+  secure_clear_vector(context.kem_shared_secret_);
+}
+#  endif
+
+#  if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+static EVP_PKEY *openssl_kem_import_peer_public_key(const kem_algorithm_info_t &info,
+                                                    const unsigned char *peer_public_key, size_t peer_public_key_size) {
+  if (nullptr == peer_public_key || peer_public_key_size != info.public_key_size) {
+    return nullptr;
+  }
+
+  openssl_raii<OSSL_PARAM_BLD> param_builder{OSSL_PARAM_BLD_new()};
+  if (nullptr == param_builder.get() || !OSSL_PARAM_BLD_push_octet_string(param_builder.get(), OSSL_PKEY_PARAM_PUB_KEY,
+                                                                          peer_public_key, peer_public_key_size)) {
+    return nullptr;
+  }
+
+  openssl_raii<OSSL_PARAM> params{OSSL_PARAM_BLD_to_param(param_builder.get())};
+  if (nullptr == params.get()) {
+    return nullptr;
+  }
+
+  openssl_raii<EVP_PKEY_CTX> fromdata_ctx{EVP_PKEY_CTX_new_from_name(nullptr, info.openssl_name, nullptr)};
+  if (nullptr == fromdata_ctx.get() || EVP_PKEY_fromdata_init(fromdata_ctx.get()) <= 0) {
+    return nullptr;
+  }
+
+  EVP_PKEY *peer_pkey = nullptr;
+  if (EVP_PKEY_fromdata(fromdata_ctx.get(), &peer_pkey, EVP_PKEY_PUBLIC_KEY, params.get()) <= 0 ||
+      nullptr == peer_pkey) {
+    reset(peer_pkey);
+    return nullptr;
+  }
+
+  return peer_pkey;
+}
+#  endif
+
+#  if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM) || defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+static bool kem_classical_ecdh_generate(int classical_ec_nid, size_t expected_public_size, EVP_PKEY *&out_pkey,
+                                        unsigned char *out_public_key) {
+  int group_id = tls1_nid2group_id(classical_ec_nid);
+  if (0 == group_id || nullptr == out_public_key) {
+    return false;
+  }
+
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{initialize_ecdh_keygen_ctx_by_group_id(group_id)};
+  if (nullptr == keygen_ctx.get()) {
+    return false;
+  }
+
+  EVP_PKEY *pkey = nullptr;
+  if (EVP_PKEY_keygen(keygen_ctx.get(), &pkey) <= 0 || nullptr == pkey) {
+    reset(pkey);
+    return false;
+  }
+
+  unsigned char *encoded = nullptr;
+  size_t encoded_size = crypto_dh_EVP_PKEY_get1_tls_encodedpoint(group_id, pkey, &encoded);
+  if (nullptr == encoded || encoded_size != expected_public_size) {
+    if (nullptr != encoded) {
+      OPENSSL_free(encoded);
+    }
+    reset(pkey);
+    return false;
+  }
+
+  memcpy(out_public_key, encoded, encoded_size);
+  OPENSSL_free(encoded);
+  out_pkey = pkey;
+  return true;
+}
+
+static bool kem_classical_ecdh_derive(int classical_ec_nid, EVP_PKEY *self_pkey, const unsigned char *peer_public_key,
+                                      size_t peer_public_key_size, size_t expected_secret_size,
+                                      unsigned char *out_secret) {
+  int group_id = tls1_nid2group_id(classical_ec_nid);
+  if (0 == group_id || nullptr == self_pkey || nullptr == peer_public_key || nullptr == out_secret) {
+    return false;
+  }
+
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{initialize_ecdh_keygen_ctx_by_group_id(group_id)};
+  if (nullptr == keygen_ctx.get()) {
+    return false;
+  }
+
+  openssl_raii<EVP_PKEY> peer_pkey{
+      initialize_peer_pkey_by_group_id(group_id, keygen_ctx.get(), peer_public_key, peer_public_key_size)};
+  if (nullptr == peer_pkey.get()) {
+    return false;
+  }
+
+  openssl_raii<EVP_PKEY_CTX> derive_ctx{EVP_PKEY_CTX_new(self_pkey, nullptr)};
+  if (nullptr == derive_ctx.get() || EVP_PKEY_derive_init(derive_ctx.get()) <= 0 ||
+      EVP_PKEY_derive_set_peer(derive_ctx.get(), peer_pkey.get()) <= 0) {
+    return false;
+  }
+
+  size_t secret_size = 0;
+  if (EVP_PKEY_derive(derive_ctx.get(), nullptr, &secret_size) <= 0 || secret_size != expected_secret_size) {
+    return false;
+  }
+
+  if (EVP_PKEY_derive(derive_ctx.get(), out_secret, &secret_size) <= 0 || secret_size != expected_secret_size) {
+    OPENSSL_cleanse(out_secret, expected_secret_size);
+    return false;
+  }
+
+  // Reject all-zero classical shared secret (RFC 7748 contributory check).
+  unsigned char nonzero_acc = 0;
+  for (size_t i = 0; i < secret_size; ++i) {
+    nonzero_acc |= out_secret[i];
+  }
+  if (0 == nonzero_acc) {
+    OPENSSL_cleanse(out_secret, expected_secret_size);
+    return false;
+  }
+
+  return true;
+}
+
+static bool kem_classical_ecdh_validate_peer_public_key(int classical_ec_nid, const unsigned char *peer_public_key,
+                                                        size_t peer_public_key_size) {
+  int group_id = tls1_nid2group_id(classical_ec_nid);
+  if (0 == group_id || nullptr == peer_public_key || 0 == peer_public_key_size) {
+    return false;
+  }
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{initialize_ecdh_keygen_ctx_by_group_id(group_id)};
+  if (nullptr == keygen_ctx.get()) {
+    return false;
+  }
+  openssl_raii<EVP_PKEY> peer_pkey{
+      initialize_peer_pkey_by_group_id(group_id, keygen_ctx.get(), peer_public_key, peer_public_key_size)};
+  return nullptr != peer_pkey.get();
+}
+#  endif
+
+static bool is_kem_algorithm_supported(const kem_algorithm_info_t &info) {
+#  if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{EVP_PKEY_CTX_new_from_name(nullptr, info.openssl_name, nullptr)};
+  if (nullptr == keygen_ctx.get() || EVP_PKEY_keygen_init(keygen_ctx.get()) <= 0) {
+    return false;
+  }
+  openssl_raii<EVP_PKEY> test_key{nullptr};
+  if (EVP_PKEY_keygen(keygen_ctx.get(), &test_key.ref()) <= 0 || nullptr == test_key.get()) {
+    return false;
+  }
+  unsigned char *encoded = nullptr;
+  size_t encoded_size = EVP_PKEY_get1_encoded_public_key(test_key.get(), &encoded);
+  if (nullptr == encoded || encoded_size != info.public_key_size) {
+    if (nullptr != encoded) {
+      OPENSSL_free(encoded);
+    }
+    return false;
+  }
+  OPENSSL_free(encoded);
+  return true;
+#  elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  bool pq_ok = false;
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == info.pq_param_set) {
+    pq_ok = true;
+  }
+#    endif
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == info.pq_param_set) {
+    pq_ok = true;
+  }
+#    endif
+  if (!pq_ok) {
+    return false;
+  }
+  if (0 == info.classical_public_size) {
+    return true;
+  }
+#    ifdef NID_X25519
+  if (NID_X25519 == info.classical_ec_nid) {
+    return true;
+  }
+#    endif
+  if (0 == info.classical_ec_nid) {
+    return false;
+  }
+  int group_id = tls1_nid2group_id(info.classical_ec_nid);
+  if (0 == group_id) {
+    return false;
+  }
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{initialize_ecdh_keygen_ctx_by_group_id(group_id)};
+  return nullptr != keygen_ctx.get();
+#  elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  if (0 == libressl_mlkem_rank(info.pq_param_set)) {
+    return false;
+  }
+  if (0 == info.classical_public_size) {
+    return true;
+  }
+  if (0 == info.classical_ec_nid) {
+    return false;
+  }
+  int group_id = tls1_nid2group_id(info.classical_ec_nid);
+  if (0 == group_id) {
+    return false;
+  }
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{initialize_ecdh_keygen_ctx_by_group_id(group_id)};
+  return nullptr != keygen_ctx.get();
+#  else
+  COMPILER_UNUSED(info);
+  return false;
+#  endif
+}
+
+static bool kem_validate_peer_public_key(const kem_algorithm_info_t &info, const unsigned char *peer_public_key,
+                                         size_t peer_public_key_size) {
+  if (nullptr == peer_public_key || peer_public_key_size != info.public_key_size) {
+    return false;
+  }
+#  if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+  openssl_raii<EVP_PKEY> peer_pkey{openssl_kem_import_peer_public_key(info, peer_public_key, peer_public_key_size)};
+  if (nullptr == peer_pkey.get()) {
+    return false;
+  }
+  openssl_raii<EVP_PKEY_CTX> encap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, peer_pkey.get(), nullptr)};
+  return nullptr != encap_ctx.get() && EVP_PKEY_encapsulate_init(encap_ctx.get(), nullptr) > 0;
+#  elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  const unsigned char *pq_pub = info.classical_first ? (peer_public_key + info.classical_public_size) : peer_public_key;
+  const unsigned char *classical_pub = info.classical_first ? peer_public_key : (peer_public_key + info.pq_public_size);
+  if (info.classical_public_size > 0) {
+#    ifdef NID_X25519
+    if (NID_X25519 != info.classical_ec_nid)
+#    endif
+    {
+      if (!kem_classical_ecdh_validate_peer_public_key(info.classical_ec_nid, classical_pub,
+                                                       info.classical_public_size)) {
+        return false;
+      }
+    }
+  }
+  CBS cbs;
+  CBS_init(&cbs, pq_pub, info.pq_public_size);
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == info.pq_param_set) {
+    struct MLKEM768_public_key parsed_pub;
+    return 1 == MLKEM768_parse_public_key(&parsed_pub, &cbs);
+  }
+#    endif
+#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == info.pq_param_set) {
+    struct MLKEM1024_public_key parsed_pub;
+    return 1 == MLKEM1024_parse_public_key(&parsed_pub, &cbs);
+  }
+#    endif
+  return false;
+#  elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  const unsigned char *pq_pub = info.classical_first ? (peer_public_key + info.classical_public_size) : peer_public_key;
+  const unsigned char *classical_pub = info.classical_first ? peer_public_key : (peer_public_key + info.pq_public_size);
+  if (info.classical_public_size > 0 &&
+      !kem_classical_ecdh_validate_peer_public_key(info.classical_ec_nid, classical_pub, info.classical_public_size)) {
+    return false;
+  }
+  int rank = libressl_mlkem_rank(info.pq_param_set);
+  if (0 == rank) {
+    return false;
+  }
+  MLKEM_public_key *parsed_pub = MLKEM_public_key_new(rank);
+  if (nullptr == parsed_pub) {
+    return false;
+  }
+  bool ok = 1 == MLKEM_parse_public_key(parsed_pub, pq_pub, info.pq_public_size);
+  MLKEM_public_key_free(parsed_pub);
+  return ok;
+#  else
+  return false;
+#  endif
+}
+
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+static bool kem_has_self_private_key(const kem_algorithm_info_t &info, const dh::dh_context_t &context) {
+#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+  COMPILER_UNUSED(info);
+  return nullptr != context.openssl_kem_pkey_;
+#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  bool has_pq = false;
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == info.pq_param_set && context.boringssl_mlkem768_priv_) {
+    has_pq = true;
+  }
+#      endif
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == info.pq_param_set && context.boringssl_mlkem1024_priv_) {
+    has_pq = true;
+  }
+#      endif
+  if (!has_pq) {
+    return false;
+  }
+  if (0 == info.classical_public_size) {
+    return true;
+  }
+#      ifdef NID_X25519
+  if (NID_X25519 == info.classical_ec_nid) {
+    return context.boringssl_has_x25519_priv_;
+  }
+#      endif
+  return nullptr != context.openssl_kem_pkey_;
+#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  if (nullptr == context.libressl_kem_priv_) {
+    return false;
+  }
+  if (0 == info.classical_public_size) {
+    return true;
+  }
+  return nullptr != context.openssl_kem_pkey_;
+#    else
+  COMPILER_UNUSED(info);
+  COMPILER_UNUSED(context);
+  return false;
+#    endif
+}
+
+static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_t &kem_info,
+                                             dh::dh_context_t &dh_context, std::vector<unsigned char> &public_key) {
+  public_key.clear();
+  clear_kem_context(dh_context);
+
+#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+  openssl_raii<EVP_PKEY_CTX> keygen_ctx{EVP_PKEY_CTX_new_from_name(nullptr, kem_info.openssl_name, nullptr)};
+  if (nullptr == keygen_ctx.get() || EVP_PKEY_keygen_init(keygen_ctx.get()) <= 0) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+  }
+
+  EVP_PKEY *pkey = nullptr;
+  if (EVP_PKEY_keygen(keygen_ctx.get(), &pkey) <= 0 || nullptr == pkey) {
+    reset(pkey);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+  }
+
+  unsigned char *encoded_pub = nullptr;
+  size_t encoded_pub_size = EVP_PKEY_get1_encoded_public_key(pkey, &encoded_pub);
+  if (nullptr == encoded_pub || encoded_pub_size != kem_info.public_key_size) {
+    if (nullptr != encoded_pub) {
+      OPENSSL_free(encoded_pub);
+    }
+    reset(pkey);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+  }
+
+  public_key.assign(encoded_pub, encoded_pub + encoded_pub_size);
+  OPENSSL_free(encoded_pub);
+  dh_context.openssl_kem_pkey_ = pkey;
+  dh_context.kem_self_public_key_ = public_key;
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+
+#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  public_key.resize(kem_info.public_key_size, 0);
+  unsigned char *pq_pub_ptr =
+      kem_info.classical_first ? (public_key.data() + kem_info.classical_public_size) : public_key.data();
+  unsigned char *classical_pub_ptr =
+      kem_info.classical_first ? public_key.data() : (public_key.data() + kem_info.pq_public_size);
+
+  bool pq_generated = false;
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set) {
+    dh_context.boringssl_mlkem768_priv_ = gsl::make_unique<struct MLKEM768_private_key>();
+    MLKEM768_generate_key(pq_pub_ptr, nullptr, dh_context.boringssl_mlkem768_priv_.get());
+    pq_generated = true;
+  }
+#      endif
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == kem_info.pq_param_set) {
+    dh_context.boringssl_mlkem1024_priv_ = gsl::make_unique<struct MLKEM1024_private_key>();
+    MLKEM1024_generate_key(pq_pub_ptr, nullptr, dh_context.boringssl_mlkem1024_priv_.get());
+    pq_generated = true;
+  }
+#      endif
+  if (!pq_generated) {
+    public_key.clear();
+    clear_kem_context(dh_context);
+    return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
+  }
+
+  if (kem_info.classical_public_size > 0) {
+#      ifdef NID_X25519
+    if (NID_X25519 == kem_info.classical_ec_nid) {
+      X25519_keypair(classical_pub_ptr, dh_context.boringssl_x25519_priv_);
+      dh_context.boringssl_has_x25519_priv_ = true;
+    } else
+#      endif
+    {
+      if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size,
+                                       dh_context.openssl_kem_pkey_, classical_pub_ptr)) {
+        public_key.clear();
+        clear_kem_context(dh_context);
+        return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+      }
+    }
+  }
+
+  dh_context.kem_self_public_key_ = public_key;
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+
+#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  int rank = libressl_mlkem_rank(kem_info.pq_param_set);
+  if (0 == rank) {
+    return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
+  }
+
+  MLKEM_private_key *priv = MLKEM_private_key_new(rank);
+  if (nullptr == priv) {
+    return setup_errorno(self, 0, dh::error_code_t::kMalloc);
+  }
+
+  uint8_t *raw_pq_pub = nullptr;
+  size_t raw_pq_pub_size = 0;
+  if (1 != MLKEM_generate_key(priv, &raw_pq_pub, &raw_pq_pub_size, nullptr, nullptr) || nullptr == raw_pq_pub ||
+      raw_pq_pub_size != kem_info.pq_public_size) {
+    if (nullptr != raw_pq_pub) {
+      std::free(raw_pq_pub);
+    }
+    MLKEM_private_key_free(priv);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+  }
+
+  public_key.resize(kem_info.public_key_size, 0);
+  unsigned char *pq_pub_ptr =
+      kem_info.classical_first ? (public_key.data() + kem_info.classical_public_size) : public_key.data();
+  unsigned char *classical_pub_ptr =
+      kem_info.classical_first ? public_key.data() : (public_key.data() + kem_info.pq_public_size);
+  memcpy(pq_pub_ptr, raw_pq_pub, raw_pq_pub_size);
+  std::free(raw_pq_pub);
+  dh_context.libressl_kem_priv_ = priv;
+
+  if (kem_info.classical_public_size > 0) {
+    if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size,
+                                     dh_context.openssl_kem_pkey_, classical_pub_ptr)) {
+      public_key.clear();
+      clear_kem_context(dh_context);
+      return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+    }
+  }
+
+  dh_context.kem_self_public_key_ = public_key;
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+#    endif
+}
+
+static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &kem_info,
+                                        const unsigned char *peer_public_key, size_t peer_public_key_size,
+                                        std::vector<unsigned char> &ciphertext,
+                                        std::vector<unsigned char> &shared_secret) {
+  ciphertext.clear();
+  shared_secret.clear();
+  if (nullptr == peer_public_key || 0 == peer_public_key_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInvalidParam);
+  }
+  if (peer_public_key_size != kem_info.public_key_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
+  }
+
+#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+  openssl_raii<EVP_PKEY> peer_pkey{openssl_kem_import_peer_public_key(kem_info, peer_public_key, peer_public_key_size)};
+  if (nullptr == peer_pkey.get()) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhReadKey);
+  }
+
+  openssl_raii<EVP_PKEY_CTX> encap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, peer_pkey.get(), nullptr)};
+  if (nullptr == encap_ctx.get() || EVP_PKEY_encapsulate_init(encap_ctx.get(), nullptr) <= 0) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  size_t ct_size = 0;
+  size_t ss_size = 0;
+  if (EVP_PKEY_encapsulate(encap_ctx.get(), nullptr, &ct_size, nullptr, &ss_size) <= 0 ||
+      ct_size != kem_info.ciphertext_size || ss_size != kem_info.shared_secret_size) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  ciphertext.resize(ct_size, 0);
+  shared_secret.resize(ss_size, 0);
+  if (EVP_PKEY_encapsulate(encap_ctx.get(), ciphertext.data(), &ct_size, shared_secret.data(), &ss_size) <= 0 ||
+      ct_size != kem_info.ciphertext_size || ss_size != kem_info.shared_secret_size) {
+    ciphertext.clear();
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+  ciphertext.resize(ct_size);
+  shared_secret.resize(ss_size);
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+
+#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  const unsigned char *peer_pq_pub =
+      kem_info.classical_first ? (peer_public_key + kem_info.classical_public_size) : peer_public_key;
+  const unsigned char *peer_classical_pub =
+      kem_info.classical_first ? peer_public_key : (peer_public_key + kem_info.pq_public_size);
+
+  ciphertext.resize(kem_info.ciphertext_size, 0);
+  shared_secret.resize(kem_info.shared_secret_size, 0);
+  unsigned char *pq_ct_ptr =
+      kem_info.classical_first ? (ciphertext.data() + kem_info.classical_public_size) : ciphertext.data();
+  unsigned char *classical_ct_ptr =
+      kem_info.classical_first ? ciphertext.data() : (ciphertext.data() + kem_info.pq_ciphertext_size);
+  unsigned char *pq_ss_ptr =
+      kem_info.classical_first ? (shared_secret.data() + kem_info.classical_secret_size) : shared_secret.data();
+  unsigned char *classical_ss_ptr =
+      kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
+
+  CBS cbs;
+  CBS_init(&cbs, peer_pq_pub, kem_info.pq_public_size);
+  bool pq_encapped = false;
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set) {
+    struct MLKEM768_public_key parsed_pub;
+    if (1 != MLKEM768_parse_public_key(&parsed_pub, &cbs)) {
+      ciphertext.clear();
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
+    }
+    MLKEM768_encap(pq_ct_ptr, pq_ss_ptr, &parsed_pub);
+    pq_encapped = true;
+  }
+#      endif
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == kem_info.pq_param_set) {
+    struct MLKEM1024_public_key parsed_pub;
+    if (1 != MLKEM1024_parse_public_key(&parsed_pub, &cbs)) {
+      ciphertext.clear();
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
+    }
+    MLKEM1024_encap(pq_ct_ptr, pq_ss_ptr, &parsed_pub);
+    pq_encapped = true;
+  }
+#      endif
+  if (!pq_encapped) {
+    ciphertext.clear();
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
+  }
+
+  if (kem_info.classical_public_size > 0) {
+#      ifdef NID_X25519
+    if (NID_X25519 == kem_info.classical_ec_nid) {
+      unsigned char ephemeral_priv[X25519_PRIVATE_KEY_LEN] = {};
+      X25519_keypair(classical_ct_ptr, ephemeral_priv);
+      int ok = X25519(classical_ss_ptr, ephemeral_priv, peer_classical_pub);
+      OPENSSL_cleanse(ephemeral_priv, sizeof(ephemeral_priv));
+      if (1 != ok) {
+        ciphertext.clear();
+        secure_clear_vector(shared_secret);
+        return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+      }
+    } else
+#      endif
+    {
+      openssl_raii<EVP_PKEY> ephemeral_pkey{nullptr};
+      if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size, ephemeral_pkey.ref(),
+                                       classical_ct_ptr) ||
+          !kem_classical_ecdh_derive(kem_info.classical_ec_nid, ephemeral_pkey.get(), peer_classical_pub,
+                                     kem_info.classical_public_size, kem_info.classical_secret_size,
+                                     classical_ss_ptr)) {
+        ciphertext.clear();
+        secure_clear_vector(shared_secret);
+        return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+      }
+    }
+  }
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+
+#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  int rank = libressl_mlkem_rank(kem_info.pq_param_set);
+  if (0 == rank) {
+    return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
+  }
+
+  const unsigned char *peer_pq_pub =
+      kem_info.classical_first ? (peer_public_key + kem_info.classical_public_size) : peer_public_key;
+  const unsigned char *peer_classical_pub =
+      kem_info.classical_first ? peer_public_key : (peer_public_key + kem_info.pq_public_size);
+
+  MLKEM_public_key *parsed_pub = MLKEM_public_key_new(rank);
+  if (nullptr == parsed_pub) {
+    return setup_errorno(self, 0, dh::error_code_t::kMalloc);
+  }
+  if (1 != MLKEM_parse_public_key(parsed_pub, peer_pq_pub, kem_info.pq_public_size)) {
+    MLKEM_public_key_free(parsed_pub);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhReadKey);
+  }
+
+  uint8_t *raw_ct = nullptr;
+  size_t raw_ct_size = 0;
+  uint8_t *raw_ss = nullptr;
+  size_t raw_ss_size = 0;
+  int encap_ok = MLKEM_encap(parsed_pub, &raw_ct, &raw_ct_size, &raw_ss, &raw_ss_size);
+  MLKEM_public_key_free(parsed_pub);
+  if (1 != encap_ok || nullptr == raw_ct || nullptr == raw_ss || raw_ct_size != kem_info.pq_ciphertext_size ||
+      raw_ss_size != kem_info.pq_secret_size) {
+    if (nullptr != raw_ct) {
+      OPENSSL_cleanse(raw_ct, raw_ct_size);
+      std::free(raw_ct);
+    }
+    if (nullptr != raw_ss) {
+      OPENSSL_cleanse(raw_ss, raw_ss_size);
+      std::free(raw_ss);
+    }
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  ciphertext.resize(kem_info.ciphertext_size, 0);
+  shared_secret.resize(kem_info.shared_secret_size, 0);
+  unsigned char *pq_ct_ptr =
+      kem_info.classical_first ? (ciphertext.data() + kem_info.classical_public_size) : ciphertext.data();
+  unsigned char *classical_ct_ptr =
+      kem_info.classical_first ? ciphertext.data() : (ciphertext.data() + kem_info.pq_ciphertext_size);
+  unsigned char *pq_ss_ptr =
+      kem_info.classical_first ? (shared_secret.data() + kem_info.classical_secret_size) : shared_secret.data();
+  unsigned char *classical_ss_ptr =
+      kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
+
+  memcpy(pq_ct_ptr, raw_ct, raw_ct_size);
+  memcpy(pq_ss_ptr, raw_ss, raw_ss_size);
+  OPENSSL_cleanse(raw_ct, raw_ct_size);
+  std::free(raw_ct);
+  OPENSSL_cleanse(raw_ss, raw_ss_size);
+  std::free(raw_ss);
+
+  if (kem_info.classical_public_size > 0) {
+    openssl_raii<EVP_PKEY> ephemeral_pkey{nullptr};
+    if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size, ephemeral_pkey.ref(),
+                                     classical_ct_ptr) ||
+        !kem_classical_ecdh_derive(kem_info.classical_ec_nid, ephemeral_pkey.get(), peer_classical_pub,
+                                   kem_info.classical_public_size, kem_info.classical_secret_size, classical_ss_ptr)) {
+      ciphertext.clear();
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+    }
+  }
+
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+#    endif
+}
+
+static dh::error_code_t kem_decapsulate(dh &self, const kem_algorithm_info_t &kem_info, dh::dh_context_t &dh_context,
+                                        const unsigned char *ciphertext, size_t ciphertext_size,
+                                        std::vector<unsigned char> &shared_secret) {
+  shared_secret.clear();
+  if (nullptr == ciphertext || 0 == ciphertext_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInvalidParam);
+  }
+  if (!kem_has_self_private_key(kem_info, dh_context)) {
+    return setup_errorno(self, 0, dh::error_code_t::kNotInited);
+  }
+  if (ciphertext_size != kem_info.ciphertext_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
+  }
+
+#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+  openssl_raii<EVP_PKEY_CTX> decap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, dh_context.openssl_kem_pkey_, nullptr)};
+  if (nullptr == decap_ctx.get() || EVP_PKEY_decapsulate_init(decap_ctx.get(), nullptr) <= 0) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  size_t ss_size = 0;
+  if (EVP_PKEY_decapsulate(decap_ctx.get(), nullptr, &ss_size, ciphertext, ciphertext_size) <= 0 ||
+      ss_size != kem_info.shared_secret_size) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  shared_secret.resize(ss_size, 0);
+  if (EVP_PKEY_decapsulate(decap_ctx.get(), shared_secret.data(), &ss_size, ciphertext, ciphertext_size) <= 0 ||
+      ss_size != kem_info.shared_secret_size) {
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+  shared_secret.resize(ss_size);
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+
+#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+  const unsigned char *pq_ct = kem_info.classical_first ? (ciphertext + kem_info.classical_public_size) : ciphertext;
+  const unsigned char *classical_ct =
+      kem_info.classical_first ? ciphertext : (ciphertext + kem_info.pq_ciphertext_size);
+
+  shared_secret.resize(kem_info.shared_secret_size, 0);
+  unsigned char *pq_ss_ptr =
+      kem_info.classical_first ? (shared_secret.data() + kem_info.classical_secret_size) : shared_secret.data();
+  unsigned char *classical_ss_ptr =
+      kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
+
+  bool pq_decapped = false;
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set && dh_context.boringssl_mlkem768_priv_) {
+    if (1 != MLKEM768_decap(pq_ss_ptr, pq_ct, kem_info.pq_ciphertext_size, dh_context.boringssl_mlkem768_priv_.get())) {
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+    }
+    pq_decapped = true;
+  }
+#      endif
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == kem_info.pq_param_set && dh_context.boringssl_mlkem1024_priv_) {
+    if (1 !=
+        MLKEM1024_decap(pq_ss_ptr, pq_ct, kem_info.pq_ciphertext_size, dh_context.boringssl_mlkem1024_priv_.get())) {
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+    }
+    pq_decapped = true;
+  }
+#      endif
+  if (!pq_decapped) {
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, 0, dh::error_code_t::kNotInited);
+  }
+
+  if (kem_info.classical_public_size > 0) {
+#      ifdef NID_X25519
+    if (NID_X25519 == kem_info.classical_ec_nid) {
+      if (1 != X25519(classical_ss_ptr, dh_context.boringssl_x25519_priv_, classical_ct)) {
+        secure_clear_vector(shared_secret);
+        return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+      }
+    } else
+#      endif
+    {
+      if (!kem_classical_ecdh_derive(kem_info.classical_ec_nid, dh_context.openssl_kem_pkey_, classical_ct,
+                                     kem_info.classical_public_size, kem_info.classical_secret_size,
+                                     classical_ss_ptr)) {
+        secure_clear_vector(shared_secret);
+        return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+      }
+    }
+  }
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+
+#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+  const unsigned char *pq_ct = kem_info.classical_first ? (ciphertext + kem_info.classical_public_size) : ciphertext;
+  const unsigned char *classical_ct =
+      kem_info.classical_first ? ciphertext : (ciphertext + kem_info.pq_ciphertext_size);
+
+  uint8_t *raw_ss = nullptr;
+  size_t raw_ss_size = 0;
+  if (1 != MLKEM_decap(dh_context.libressl_kem_priv_, pq_ct, kem_info.pq_ciphertext_size, &raw_ss, &raw_ss_size) ||
+      nullptr == raw_ss || raw_ss_size != kem_info.pq_secret_size) {
+    if (nullptr != raw_ss) {
+      OPENSSL_cleanse(raw_ss, raw_ss_size);
+      std::free(raw_ss);
+    }
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  shared_secret.resize(kem_info.shared_secret_size, 0);
+  unsigned char *pq_ss_ptr =
+      kem_info.classical_first ? (shared_secret.data() + kem_info.classical_secret_size) : shared_secret.data();
+  unsigned char *classical_ss_ptr =
+      kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
+
+  memcpy(pq_ss_ptr, raw_ss, raw_ss_size);
+  OPENSSL_cleanse(raw_ss, raw_ss_size);
+  std::free(raw_ss);
+
+  if (kem_info.classical_public_size > 0) {
+    if (!kem_classical_ecdh_derive(kem_info.classical_ec_nid, dh_context.openssl_kem_pkey_, classical_ct,
+                                   kem_info.classical_public_size, kem_info.classical_secret_size, classical_ss_ptr)) {
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+    }
+  }
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+#    endif
+}
+#  endif
 }  // namespace
 }  // namespace details
 
@@ -1146,6 +2367,7 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
   }
 
   int ecp_idx = 1;
+  const details::kem_algorithm_info_t *kem_info = nullptr;
   method_t method = method_t::kDh;
   if (name.size() > 5 && 0 == UTIL_STRFUNC_STRNCASE_CMP("ecdh:", name.data(), 5)) {
     method = method_t::kEcdh;
@@ -1178,6 +2400,12 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
       return error_code_t::kNotSupport;
     }
 #  endif
+  } else if (name.size() > 4 && 0 == UTIL_STRFUNC_STRNCASE_CMP("kem:", name.data(), 4)) {
+    method = method_t::kKem;
+    kem_info = details::find_kem_by_name(name.data() + 4, name.size() - 4);
+    if (nullptr == kem_info || !details::is_kem_algorithm_supported(*kem_info)) {
+      return error_code_t::kNotSupport;
+    }
   }
 
   error_code_t ret = init(method);
@@ -1331,6 +2559,14 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
 #  endif
       break;
     }
+    case method_t::kKem: {
+      if (nullptr == kem_info) {
+        ret = error_code_t::kNotSupport;
+        break;
+      }
+      dh_param_->kem_id = static_cast<int32_t>(kem_info->id);
+      break;
+    }
     default: {
       ret = error_code_t::kNotSupport;
       break;
@@ -1339,6 +2575,7 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(nostd::string_vi
 
   if (static_cast<int32_t>(ret) < 0) {
     reset();
+    return ret;
   }
 
   flags_ |= static_cast<uint32_t>(flags_t::kServerMode);
@@ -1353,6 +2590,12 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::init(method_t method)
 
   if (method_t::kInvalid == method) {
     return error_code_t::kInvalidParam;
+  }
+
+  if (method_t::kKem == method) {
+#  if !defined(CRYPTO_DH_HAS_KEM_BACKEND)
+    return error_code_t::kNotSupport;
+#  endif
   }
 
 // random engine
@@ -1387,7 +2630,8 @@ ATFRAMEWORK_UTILS_API void dh::shared_context::reset() {
 
   switch (method_) {
     case method_t::kDh:
-    case method_t::kEcdh: {
+    case method_t::kEcdh:
+    case method_t::kKem: {
 // clear pem file buffer
 #  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
       defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
@@ -1404,6 +2648,7 @@ ATFRAMEWORK_UTILS_API void dh::shared_context::reset() {
       // clear ecp
       dh_param_->group_id = MBEDTLS_ECP_DP_NONE;
 #  endif
+      dh_param_->kem_id = 0;
       break;
     }
     default: {
@@ -1437,9 +2682,10 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::shared_context::random(void *output, 
 #  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
       defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
 #    if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
-  if (!RAND_bytes(reinterpret_cast<unsigned char *>(output), static_cast<size_t>(output_sz))) {
+  if (RAND_bytes(reinterpret_cast<unsigned char *>(output), output_sz) != 1) {
 #    else
-  if (!RAND_bytes(reinterpret_cast<unsigned char *>(output), static_cast<int>(output_sz))) {
+  if (output_sz > static_cast<size_t>((std::numeric_limits<int>::max)()) ||
+      RAND_bytes(reinterpret_cast<unsigned char *>(output), static_cast<int>(output_sz)) != 1) {
 #    endif
     ret = error_code_t::kOperation;
   }
@@ -1640,8 +2886,22 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::init(shared_context::ptr_t shared_con
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+      if (false == shared_context_ptr->is_client_mode()) {
+        if (nullptr == details::find_kem_by_id(shared_context_ptr->get_dh_parameter().kem_id)) {
+          ret = error_code_t::kNotServerMode;
+          break;
+        }
+      }
+#  else
+      ret = error_code_t::kNotSupport;
+#  endif
+      break;
+    }
     default: {
-      details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
@@ -1684,8 +2944,16 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::close() {
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
+      defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
+      details::clear_kem_context(*dh_context_);
+#  endif
+      break;
+    }
     default: {
       details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
@@ -1915,8 +3183,43 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::make_params(std::vector<unsigned char
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+      const details::kem_algorithm_info_t *kem_info =
+          details::find_kem_by_id(shared_context_->get_dh_parameter().kem_id);
+      if (nullptr == kem_info) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhparam);
+        break;
+      }
+
+      std::vector<unsigned char> raw_public_key;
+      ret = details::kem_generate_keypair(*this, *kem_info, *dh_context_, raw_public_key);
+      if (error_code_t::kOk != ret) {
+        break;
+      }
+
+      if (raw_public_key.size() > (std::numeric_limits<uint16_t>::max)()) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhGenerateKey);
+        break;
+      }
+
+      // Framed KEM ServerKeyExchange: [1B NAMED_CURVE_TYPE][2B TLS group id][2B key length][raw encapsulation key]
+      param.resize(details::kKemServerKeyExchangeHeaderSize + raw_public_key.size(), 0);
+      unsigned char *param_data = param.data();
+      param_data[0] = NAMED_CURVE_TYPE;
+      param_data[1] = static_cast<unsigned char>((kem_info->tls_group_id >> 8) & 0xFF);
+      param_data[2] = static_cast<unsigned char>(kem_info->tls_group_id & 0xFF);
+      param_data[3] = static_cast<unsigned char>((raw_public_key.size() >> 8) & 0xFF);
+      param_data[4] = static_cast<unsigned char>(raw_public_key.size() & 0xFF);
+      memcpy(param_data + details::kKemServerKeyExchangeHeaderSize, raw_public_key.data(), raw_public_key.size());
+#  else
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+#  endif
+      break;
+    }
     default: {
-      details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
@@ -2025,8 +3328,55 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::read_params(const unsigned char *inpu
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+      if (ilen < details::kKemServerKeyExchangeHeaderSize || NAMED_CURVE_TYPE != input[0]) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadParam);
+        break;
+      }
+
+      uint16_t group_id =
+          static_cast<uint16_t>((static_cast<uint16_t>(input[1]) << 8) | static_cast<uint16_t>(input[2]));
+      size_t encoded_key_len = (static_cast<size_t>(input[3]) << 8) | static_cast<size_t>(input[4]);
+      if (0 == encoded_key_len || encoded_key_len > ilen - details::kKemServerKeyExchangeHeaderSize) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadParam);
+        break;
+      }
+
+      const details::kem_algorithm_info_t *kem_info = details::find_kem_by_tls_group_id(group_id);
+      if (nullptr == kem_info || !details::is_kem_algorithm_supported(*kem_info)) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+        break;
+      }
+
+      if (encoded_key_len != kem_info->public_key_size) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadParam);
+        break;
+      }
+
+      int32_t current_kem_id = shared_context_->dh_param_->kem_id;
+      if (0 != current_kem_id && current_kem_id != static_cast<int32_t>(kem_info->id)) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kAlgorithmMismatch);
+        break;
+      }
+      shared_context_->dh_param_->kem_id = static_cast<int32_t>(kem_info->id);
+
+      const unsigned char *peer_pub = &input[details::kKemServerKeyExchangeHeaderSize];
+      if (!details::kem_validate_peer_public_key(*kem_info, peer_pub, encoded_key_len)) {
+        ret = details::setup_errorno(*this, static_cast<int>(ERR_peek_error()), error_code_t::kInitDhReadKey);
+        break;
+      }
+
+      details::clear_kem_context(*dh_context_);
+      dh_context_->kem_peer_public_key_.assign(peer_pub, peer_pub + encoded_key_len);
+#  else
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+#  endif
+      break;
+    }
     default: {
-      details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
@@ -2136,22 +3486,53 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::make_public(std::vector<unsigned char
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+      const details::kem_algorithm_info_t *kem_info =
+          details::find_kem_by_id(shared_context_->get_dh_parameter().kem_id);
+      if (nullptr == kem_info) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadParam);
+        break;
+      }
+      if (!dh_context_->kem_peer_public_key_.empty()) {
+        std::vector<unsigned char> raw_ciphertext;
+        std::vector<unsigned char> raw_secret;
+        ret = details::kem_encapsulate(*this, *kem_info, dh_context_->kem_peer_public_key_.data(),
+                                       dh_context_->kem_peer_public_key_.size(), raw_ciphertext, raw_secret);
+        if (error_code_t::kOk != ret) {
+          break;
+        }
+        details::secure_clear_vector(dh_context_->kem_shared_secret_);
+        dh_context_->kem_shared_secret_.swap(raw_secret);
+        param.swap(raw_ciphertext);
+      } else if (!dh_context_->kem_self_public_key_.empty()) {
+        param = dh_context_->kem_self_public_key_;
+      } else {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadParam);
+      }
+#  else
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+#  endif
+      break;
+    }
     default: {
-      details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
   return ret;
 }
 
-ATFRAMEWORK_UTILS_API dh::error_code_t dh::read_public(const unsigned char *input, size_t ilen) {
+ATFRAMEWORK_UTILS_API dh::error_code_t dh::read_public(const unsigned char *input, size_t ilen,
+                                                       std::vector<unsigned char> *kem_ciphertext) {
   if (!shared_context_) {
     return details::setup_errorno(*this, 0, error_code_t::kNotInited);
   }
 
 #  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
       defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
-  if (nullptr == shared_context_->get_dh_parameter().keygen_ctx) {
+  if (method_t::kKem != shared_context_->get_method() && nullptr == shared_context_->get_dh_parameter().keygen_ctx) {
     return details::setup_errorno(*this, 0, error_code_t::kNotInited);
   }
 #  endif
@@ -2289,15 +3670,58 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::read_public(const unsigned char *inpu
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+      const details::kem_algorithm_info_t *kem_info =
+          details::find_kem_by_id(shared_context_->get_dh_parameter().kem_id);
+      if (nullptr == kem_info) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadKey);
+        break;
+      }
+
+      if (nullptr != kem_ciphertext) {
+        kem_ciphertext->clear();
+        std::vector<unsigned char> raw_ciphertext;
+        std::vector<unsigned char> raw_secret;
+        ret = details::kem_encapsulate(*this, *kem_info, input, ilen, raw_ciphertext, raw_secret);
+        if (error_code_t::kOk != ret) {
+          details::secure_clear_vector(dh_context_->kem_shared_secret_);
+          break;
+        }
+        dh_context_->kem_peer_ciphertext_.clear();
+        details::secure_clear_vector(dh_context_->kem_shared_secret_);
+        dh_context_->kem_shared_secret_.swap(raw_secret);
+        kem_ciphertext->swap(raw_ciphertext);
+      } else {
+        if (!details::kem_has_self_private_key(*kem_info, *dh_context_)) {
+          ret = details::setup_errorno(*this, 0, error_code_t::kInitDhReadKey);
+          break;
+        }
+        if (ilen != kem_info->ciphertext_size) {
+          ret = details::setup_errorno(*this, 0, error_code_t::kInvalidParam);
+          break;
+        }
+        details::secure_clear_vector(dh_context_->kem_shared_secret_);
+        dh_context_->kem_peer_ciphertext_.assign(input, input + ilen);
+      }
+#  else
+      COMPILER_UNUSED(kem_ciphertext);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+#  endif
+      break;
+    }
     default: {
-      details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
   return ret;
 }
 
-ATFRAMEWORK_UTILS_API dh::error_code_t dh::calc_secret(std::vector<unsigned char> &output) {
+ATFRAMEWORK_UTILS_API dh::error_code_t dh::calc_secret(std::vector<unsigned char> &output,
+                                                       const unsigned char *kem_ciphertext,
+                                                       size_t kem_ciphertext_size) {
   if (!shared_context_) {
     return details::setup_errorno(*this, 0, error_code_t::kNotInited);
   }
@@ -2461,8 +3885,38 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::calc_secret(std::vector<unsigned char
 #  endif
       break;
     }
+    case method_t::kKem: {
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
+      const details::kem_algorithm_info_t *kem_info =
+          details::find_kem_by_id(shared_context_->get_dh_parameter().kem_id);
+      if (nullptr == kem_info) {
+        ret = details::setup_errorno(*this, 0, error_code_t::kNotInited);
+        break;
+      }
+      if (nullptr != kem_ciphertext || 0 != kem_ciphertext_size) {
+        if (nullptr == kem_ciphertext || 0 == kem_ciphertext_size) {
+          ret = details::setup_errorno(*this, 0, error_code_t::kInvalidParam);
+          break;
+        }
+        ret = details::kem_decapsulate(*this, *kem_info, *dh_context_, kem_ciphertext, kem_ciphertext_size, output);
+      } else if (!dh_context_->kem_shared_secret_.empty()) {
+        output = dh_context_->kem_shared_secret_;
+      } else if (!dh_context_->kem_peer_ciphertext_.empty()) {
+        ret = details::kem_decapsulate(*this, *kem_info, *dh_context_, dh_context_->kem_peer_ciphertext_.data(),
+                                       dh_context_->kem_peer_ciphertext_.size(), output);
+      } else {
+        ret = details::setup_errorno(*this, 0, error_code_t::kNotInited);
+      }
+#  else
+      COMPILER_UNUSED(kem_ciphertext);
+      COMPILER_UNUSED(kem_ciphertext_size);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+#  endif
+      break;
+    }
     default: {
-      details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      ret = details::setup_errorno(*this, 0, error_code_t::kNotSupport);
+      break;
     }
   }
 
@@ -2471,7 +3925,17 @@ ATFRAMEWORK_UTILS_API dh::error_code_t dh::calc_secret(std::vector<unsigned char
 
 ATFRAMEWORK_UTILS_API const std::vector<std::string> &dh::get_all_curve_names() {
   static std::vector<std::string> ret;
-  if (ret.empty()) {
+  static bool initialized = false;
+  if (!initialized) {
+    initialized = true;
+    for (size_t i = 0; i < sizeof(details::supported_kem_algorithms) / sizeof(details::supported_kem_algorithms[0]);
+         ++i) {
+      const details::kem_algorithm_info_t &info = details::supported_kem_algorithms[i];
+      if (details::is_kem_algorithm_supported(info)) {
+        ret.push_back(std::string("kem:") + info.canonical_name);
+      }
+    }
+
     for (int i = 1; details::supported_dh_curves[i][0] != nullptr; ++i) {
       if (nullptr == details::supported_dh_curves[i][0] || 0 == strlen(details::supported_dh_curves[i][0])) {
         continue;
