@@ -24,6 +24,9 @@
 #      define CRYPTO_USE_OPENSSL_WITH_OSSL_APIS 1
 #    endif
 
+// EVP_PKEY_encapsulate/decapsulate, EVP_PKEY_fromdata, and EVP_PKEY_get1_encoded_public_key were introduced in
+// OpenSSL 3.0.0, enabling provider-backed ML-KEM (e.g. oqsprovider) on 3.0-3.4 as well as built-in ML-KEM in 3.5+.
+// <openssl/ml_kem.h> (3.5+) is included opportunistically for upstream size constants only.
 #    if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) && defined(CRYPTO_USE_OPENSSL_WITH_OSSL_APIS)
 #      define CRYPTO_DH_HAS_OPENSSL_EVP_KEM 1
 #      if defined(__has_include)
@@ -1508,6 +1511,7 @@ static const kem_algorithm_info_t *find_kem_by_name(const char *name, size_t nam
   return nullptr;
 }
 
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
 static const kem_algorithm_info_t *find_kem_by_id(int32_t kem_id) {
   for (size_t i = 0; i < sizeof(supported_kem_algorithms) / sizeof(supported_kem_algorithms[0]); ++i) {
     if (static_cast<int32_t>(supported_kem_algorithms[i].id) == kem_id) {
@@ -1525,6 +1529,7 @@ static const kem_algorithm_info_t *find_kem_by_tls_group_id(uint16_t tls_group_i
   }
   return nullptr;
 }
+#  endif
 
 #  if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
       defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
@@ -1701,24 +1706,30 @@ static bool kem_classical_ecdh_validate_peer_public_key(int classical_ec_nid, co
 
 static bool is_kem_algorithm_supported(const kem_algorithm_info_t &info) {
 #  if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
-  openssl_raii<EVP_PKEY_CTX> keygen_ctx{EVP_PKEY_CTX_new_from_name(nullptr, info.openssl_name, nullptr)};
-  if (nullptr == keygen_ctx.get() || EVP_PKEY_keygen_init(keygen_ctx.get()) <= 0) {
-    return false;
-  }
-  openssl_raii<EVP_PKEY> test_key{nullptr};
-  if (EVP_PKEY_keygen(keygen_ctx.get(), &test_key.ref()) <= 0 || nullptr == test_key.get()) {
-    return false;
-  }
-  unsigned char *encoded = nullptr;
-  size_t encoded_size = EVP_PKEY_get1_encoded_public_key(test_key.get(), &encoded);
-  if (nullptr == encoded || encoded_size != info.public_key_size) {
-    if (nullptr != encoded) {
-      OPENSSL_free(encoded);
+  ERR_set_mark();
+  bool supported = false;
+  do {
+    openssl_raii<EVP_PKEY_CTX> keygen_ctx{EVP_PKEY_CTX_new_from_name(nullptr, info.openssl_name, nullptr)};
+    if (nullptr == keygen_ctx.get() || EVP_PKEY_keygen_init(keygen_ctx.get()) <= 0) {
+      break;
     }
-    return false;
-  }
-  OPENSSL_free(encoded);
-  return true;
+    openssl_raii<EVP_PKEY> test_key{nullptr};
+    if (EVP_PKEY_keygen(keygen_ctx.get(), &test_key.ref()) <= 0 || nullptr == test_key.get()) {
+      break;
+    }
+    unsigned char *encoded = nullptr;
+    size_t encoded_size = EVP_PKEY_get1_encoded_public_key(test_key.get(), &encoded);
+    if (nullptr == encoded || encoded_size != info.public_key_size) {
+      if (nullptr != encoded) {
+        OPENSSL_free(encoded);
+      }
+      break;
+    }
+    OPENSSL_free(encoded);
+    supported = true;
+  } while (false);
+  ERR_pop_to_mark();
+  return supported;
 #  elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
   bool pq_ok = false;
 #    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
@@ -1773,25 +1784,26 @@ static bool is_kem_algorithm_supported(const kem_algorithm_info_t &info) {
 #  endif
 }
 
+#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
 static bool kem_validate_peer_public_key(const kem_algorithm_info_t &info, const unsigned char *peer_public_key,
                                          size_t peer_public_key_size) {
   if (nullptr == peer_public_key || peer_public_key_size != info.public_key_size) {
     return false;
   }
-#  if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
   openssl_raii<EVP_PKEY> peer_pkey{openssl_kem_import_peer_public_key(info, peer_public_key, peer_public_key_size)};
   if (nullptr == peer_pkey.get()) {
     return false;
   }
   openssl_raii<EVP_PKEY_CTX> encap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, peer_pkey.get(), nullptr)};
   return nullptr != encap_ctx.get() && EVP_PKEY_encapsulate_init(encap_ctx.get(), nullptr) > 0;
-#  elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
   const unsigned char *pq_pub = info.classical_first ? (peer_public_key + info.classical_public_size) : peer_public_key;
   const unsigned char *classical_pub = info.classical_first ? peer_public_key : (peer_public_key + info.pq_public_size);
   if (info.classical_public_size > 0) {
-#    ifdef NID_X25519
+#      ifdef NID_X25519
     if (NID_X25519 != info.classical_ec_nid)
-#    endif
+#      endif
     {
       if (!kem_classical_ecdh_validate_peer_public_key(info.classical_ec_nid, classical_pub,
                                                        info.classical_public_size)) {
@@ -1801,20 +1813,20 @@ static bool kem_validate_peer_public_key(const kem_algorithm_info_t &info, const
   }
   CBS cbs;
   CBS_init(&cbs, pq_pub, info.pq_public_size);
-#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
   if (ml_kem_param_set_t::kMlKem768 == info.pq_param_set) {
     struct MLKEM768_public_key parsed_pub;
     return 1 == MLKEM768_parse_public_key(&parsed_pub, &cbs);
   }
-#    endif
-#    if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+#      endif
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
   if (ml_kem_param_set_t::kMlKem1024 == info.pq_param_set) {
     struct MLKEM1024_public_key parsed_pub;
     return 1 == MLKEM1024_parse_public_key(&parsed_pub, &cbs);
   }
-#    endif
+#      endif
   return false;
-#  elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
   const unsigned char *pq_pub = info.classical_first ? (peer_public_key + info.classical_public_size) : peer_public_key;
   const unsigned char *classical_pub = info.classical_first ? peer_public_key : (peer_public_key + info.pq_public_size);
   if (info.classical_public_size > 0 &&
@@ -1832,12 +1844,11 @@ static bool kem_validate_peer_public_key(const kem_algorithm_info_t &info, const
   bool ok = 1 == MLKEM_parse_public_key(parsed_pub, pq_pub, info.pq_public_size);
   MLKEM_public_key_free(parsed_pub);
   return ok;
-#  else
+#    else
   return false;
-#  endif
+#    endif
 }
 
-#  if defined(CRYPTO_DH_HAS_KEM_BACKEND)
 static bool kem_has_self_private_key(const kem_algorithm_info_t &info, const dh::dh_context_t &context) {
 #    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
   COMPILER_UNUSED(info);

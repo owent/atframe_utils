@@ -424,7 +424,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
       if (!try_read_varint(is, next_idx)) {
         return false;
       }
-      next_.insert(std::make_pair(key, next_idx));
+      if (!next_.insert(std::make_pair(key, next_idx)).second) {
+        return false;
+      }
     }
 
     return true;
@@ -434,12 +436,85 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
     if (idx_ != expected_idx || failed_ >= node_count) {
       return false;
     }
+    if (0 == expected_idx) {
+      // 根节点失败指针必须指向自身(0)且不得为叶子节点，否则 match() 不会消耗输入导致死循环
+      if (0 != failed_ || !matched_string_.empty()) {
+        return false;
+      }
+    } else if (failed_ == expected_idx) {
+      return false;
+    }
     using iter_type = typename std::map<char_t, uint32_t>::const_iterator;
     for (iter_type iter = next_.begin(); iter != next_.end(); ++iter) {
-      if (iter->second >= node_count) {
+      if (0 == iter->second || iter->second >= node_count || iter->second == expected_idx) {
         return false;
       }
     }
+    return true;
+  }
+
+  static bool validate_loaded_graph(const storage_t &storage) {
+    if (storage.empty() || storage.size() >= (static_cast<size_t>(1) << 30)) {
+      return false;
+    }
+
+    const size_t node_count = storage.size();
+    if (!storage[0] || 0 != storage[0]->failed_ || !storage[0]->matched_string_.empty()) {
+      return false;
+    }
+
+    // 校验 trie 转移边构成以 0 为根的生成树（迭代 BFS），防止环路或孤立节点导致后续 init_failed() 死循环
+    std::vector<uint8_t> trie_visited(node_count, 0);
+    std::vector<uint32_t> bfs_queue;
+    bfs_queue.reserve(node_count);
+    trie_visited[0] = 1;
+    bfs_queue.push_back(0);
+    using iter_type = typename std::map<char_t, uint32_t>::const_iterator;
+    for (size_t head = 0; head < bfs_queue.size(); ++head) {
+      const ptr_type &cur_node = storage[bfs_queue[head]];
+      if (!cur_node) {
+        return false;
+      }
+      for (iter_type iter = cur_node->next_.begin(); iter != cur_node->next_.end(); ++iter) {
+        uint32_t child = iter->second;
+        if (0 == child || static_cast<size_t>(child) >= node_count || 0 != trie_visited[child]) {
+          return false;
+        }
+        trie_visited[child] = 1;
+        bfs_queue.push_back(child);
+      }
+    }
+    if (bfs_queue.size() != node_count) {
+      return false;
+    }
+
+    // 校验失败指针图无环且全部可达根节点 0（三色迭代标记），防止 actrie::match() 沿失败链无限递归栈溢出
+    // 0: 未访问, 1: 当前路径访问中, 2: 已确认可无环到达根节点 0
+    std::vector<uint8_t> fail_state(node_count, 0);
+    fail_state[0] = 2;
+    for (uint32_t start = 1; static_cast<size_t>(start) < node_count; ++start) {
+      if (0 != fail_state[start]) {
+        continue;
+      }
+      uint32_t cur = start;
+      while (0 == fail_state[cur]) {
+        fail_state[cur] = 1;
+        uint32_t next_failed = storage[cur]->failed_;
+        if (static_cast<size_t>(next_failed) >= node_count) {
+          return false;
+        }
+        cur = next_failed;
+      }
+      if (1 == fail_state[cur]) {
+        return false;
+      }
+      uint32_t mark = start;
+      while (1 == fail_state[mark]) {
+        fail_state[mark] = 2;
+        mark = storage[mark]->failed_;
+      }
+    }
+
     return true;
   }
 
@@ -1022,6 +1097,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
       if (!node || !node->load(is) || !node->validate_loaded_node(i, node_count)) {
         return false;
       }
+    }
+    if (!trie_type::validate_loaded_graph(new_storage)) {
+      return false;
     }
 
     storage_.swap(new_storage);

@@ -399,6 +399,63 @@ CASE_TEST(ac_automation, load_rejects_malformed_and_truncated_input) {
           std::string("\x00\x00\x00\x01"
                       "a\x05",
                       6),
+      // Root node with non-zero failed_ link (node[0].failed_ = 1).
+      "ACAUTOMATION 1\r\nnode 2\r\n\r\n" + skip_zeros +
+          std::string("\x00\x01\x00\x01"
+                      "a\x01"
+                      "\x01\x00\x00\x00",
+                      10),
+      // Root node marked as leaf with non-empty matched_string_ (would infinite-loop in match()).
+      "ACAUTOMATION 1\r\nnode 1\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x01"
+                      "x\x00",
+                      5),
+      // Self-loop failure link (node[1].failed_ = 1).
+      "ACAUTOMATION 1\r\nnode 2\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x01"
+                      "a\x01"
+                      "\x01\x01\x00\x00",
+                      10),
+      // Multi-node failure-link cycle (node[1].failed_ = 2, node[2].failed_ = 1).
+      "ACAUTOMATION 1\r\nnode 3\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x02"
+                      "a\x01"
+                      "b\x02"
+                      "\x01\x02\x00\x00"
+                      "\x02\x01\x00\x00",
+                      16),
+      // Failure-link lasso into a cycle (1 -> 2 -> 3 -> 2).
+      "ACAUTOMATION 1\r\nnode 4\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x01"
+                      "a\x01"
+                      "\x01\x02\x00\x01"
+                      "b\x02"
+                      "\x02\x03\x00\x01"
+                      "c\x03"
+                      "\x03\x02\x00\x00",
+                      22),
+      // Trie next_ edge cycle (0 -> 1 -> 2 -> 1).
+      "ACAUTOMATION 1\r\nnode 3\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x01"
+                      "a\x01"
+                      "\x01\x00\x00\x01"
+                      "b\x02"
+                      "\x02\x00\x00\x01"
+                      "c\x01",
+                      18),
+      // Unreachable orphan node (node 1 not linked from root).
+      "ACAUTOMATION 1\r\nnode 2\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x00"
+                      "\x01\x00\x00\x00",
+                      8),
+      // Duplicate next_ edge key on root ('a' -> 1, 'a' -> 2).
+      "ACAUTOMATION 1\r\nnode 3\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x02"
+                      "a\x01"
+                      "a\x02"
+                      "\x01\x00\x00\x00"
+                      "\x02\x00\x00\x00",
+                      16),
   };
   for (size_t i = 0; i < sizeof(bad_inputs) / sizeof(bad_inputs[0]); ++i) {
     std::stringstream bad_stream(bad_inputs[i], std::ios::in | std::ios::binary);
@@ -409,4 +466,12 @@ CASE_TEST(ac_automation, load_rejects_malformed_and_truncated_input) {
   CASE_EXPECT_FALSE(target.is_nocase());
   CASE_EXPECT_EQ(1, target.match("keepme").size());
   CASE_EXPECT_EQ(0, target.match("abc").size());
+
+  // Valid minimal empty automaton (root node only) must still roundtrip cleanly.
+  atfw::util::string::ac_automation<> empty_src;
+  std::stringstream empty_dump(std::ios::in | std::ios::out | std::ios::binary);
+  empty_src.dump(empty_dump);
+  CASE_EXPECT_TRUE(target.load(empty_dump));
+  CASE_EXPECT_TRUE(target.is_inited());
+  CASE_EXPECT_EQ(0, target.match("keepme").size());
 }
