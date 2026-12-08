@@ -79,9 +79,9 @@ elif [[ "$1" == "coverage" ]]; then
   cd build_jobs_coverage
   cmake --build . -j --config $CONFIGURATION || cmake --build . --config $CONFIGURATION
   ctest . -VV -C $CONFIGURATION -L atframe_utils
-  lcov --directory $PWD --capture --output-file coverage-full.info
-  lcov --ignore-errors unused --remove coverage-full.info \
-    '*/sample/*' '*/test/*' '*/tools/*' '*/third_party/*' '*/CMakeFiles/*' \
+  lcov --directory $PWD --capture --ignore-errors inconsistent,inconsistent --output-file coverage-full.info
+  lcov --ignore-errors unused,inconsistent --remove coverage-full.info \
+    '*/sample/*' '*/test/*' '*/tools/*' '*/third_party/*' '*/CMakeFiles/*' '/usr/*' \
     --output-file coverage.info
 elif [[ "$1" == "codeql.configure" ]]; then
   CRYPTO_OPTIONS="-DATFRAMEWORK_CMAKE_TOOLSET_THIRD_PARTY_CRYPTO_USE_OPENSSL=ON"

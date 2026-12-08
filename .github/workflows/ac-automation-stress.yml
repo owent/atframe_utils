@@ -67,9 +67,40 @@ jobs:
         run: cmake --build build_ac_stress --parallel 2 --target ac_automation_tool ac_automation_benchmark atframe_utils_unit_test
       - name: Locate Clang sanitizer runtime
         run: |
-          runtime_dir="$(clang++ -print-runtime-dir)"
-          test -d "$runtime_dir"
-          printf 'LD_LIBRARY_PATH=%s%s\n' "$runtime_dir" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          runtime_dir=""
+          # Prefer the exact directory holding the shared ASan runtime linked by clang++
+          # (on Ubuntu 26.04 / LLVM 21, `clang++ -print-runtime-dir` can point to a non-existent
+          # target-triple directory while the runtime lives under `<resource-dir>/lib/linux`).
+          for lib in libclang_rt.asan.so "libclang_rt.asan-$(uname -m).so"; do
+            lib_path="$(clang++ -print-file-name="$lib")"
+            if [ -f "$lib_path" ]; then
+              runtime_dir="$(dirname "$lib_path")"
+              break
+            fi
+          done
+          if [ -z "$runtime_dir" ]; then
+            resource_dir="$(clang++ -print-resource-dir)"
+            found_so="$(find "$resource_dir" -maxdepth 3 -name 'libclang_rt.asan*.so*' -print -quit 2>/dev/null || true)"
+            if [ -n "$found_so" ]; then
+              runtime_dir="$(dirname "$found_so")"
+            fi
+          fi
+          if [ -z "$runtime_dir" ]; then
+            for candidate in \
+              "$(clang++ -print-runtime-dir 2>/dev/null || true)" \
+              "$(clang++ -print-resource-dir)/lib/linux"; do
+              if [ -n "$candidate" ] && [ -d "$candidate" ]; then
+                runtime_dir="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -n "$runtime_dir" ] && [ -d "$runtime_dir" ]; then
+            echo "Resolved Clang sanitizer runtime dir: $runtime_dir"
+            printf 'LD_LIBRARY_PATH=%s%s\n' "$runtime_dir" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          else
+            echo "No separate Clang sanitizer runtime directory found; relying on system linker search paths."
+          fi
       - name: Unit tests
         run: ctest --test-dir build_ac_stress -R '^atframe_utils\.unit_test$' --output-on-failure
       - name: CLI integration checks

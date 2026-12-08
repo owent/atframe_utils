@@ -192,7 +192,7 @@ jobs:
         with:
           path: |
             third_party/install
-          key: ${{ runner.os }}-coverage-${ hashFiles('.github/.cache-key') }) }}
+          key: ${{ runner.os }}-coverage-${{ hashFiles('.github/.cache-key') }}
       - name: Generate coverage
         shell: bash
         env:

@@ -16,6 +16,7 @@
 
 #include <assert.h>
 #include <algorithm>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -63,11 +64,12 @@ ATFRAMEWORK_UTILS_API_HEAD_ONLY void write_varint(std::basic_ostream<TC, TCTT> &
 }
 
 template <typename TC, typename TCTT>
-ATFRAMEWORK_UTILS_API_HEAD_ONLY uint32_t read_varint(std::basic_istream<TC, TCTT> &is) {
+ATFRAMEWORK_UTILS_API_HEAD_ONLY bool try_read_varint(std::basic_istream<TC, TCTT> &is, uint32_t &out) {
   // varint 是原始字节流，不能用格式化抽取（operator>> 会跳过空白字符，破坏 0x20/0x09/0x0A/0x0D 等值）
   typename std::basic_istream<TC, TCTT>::int_type ic = is.get();
   if (std::char_traits<TC>::eq_int_type(ic, std::char_traits<TC>::eof())) {
-    return 0;
+    out = 0;
+    return false;
   }
 
   unsigned char c = static_cast<unsigned char>(std::char_traits<TC>::to_char_type(ic));
@@ -75,11 +77,21 @@ ATFRAMEWORK_UTILS_API_HEAD_ONLY uint32_t read_varint(std::basic_istream<TC, TCTT
   for (unsigned char n = (c >> 6) & 0x03; n > 0; --n) {
     ret <<= 8;
     ic = is.get();
-    if (!std::char_traits<TC>::eq_int_type(ic, std::char_traits<TC>::eof())) {
-      ret |= static_cast<unsigned char>(std::char_traits<TC>::to_char_type(ic));
+    if (std::char_traits<TC>::eq_int_type(ic, std::char_traits<TC>::eof())) {
+      out = 0;
+      return false;
     }
+    ret |= static_cast<unsigned char>(std::char_traits<TC>::to_char_type(ic));
   }
 
+  out = ret;
+  return true;
+}
+
+template <typename TC, typename TCTT>
+ATFRAMEWORK_UTILS_API_HEAD_ONLY uint32_t read_varint(std::basic_istream<TC, TCTT> &is) {
+  uint32_t ret = 0;
+  try_read_varint(is, ret);
   return ret;
 }
 
@@ -165,10 +177,14 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie_skip_charset {
   template <typename OCH, typename OTCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY friend std::basic_istream<OCH, OTCTT> &operator>>(std::basic_istream<OCH, OTCTT> &is,
                                                                                     self_t &self) {
-    uint32_t sz = read_varint(is);
+    uint32_t sz = 0;
     self.skip_code_.clear();
+    if (!try_read_varint(is, sz)) {
+      is.setstate(std::ios_base::failbit);
+      return is;
+    }
     for (uint32_t i = 0; i < sz; ++i) {
-      CH c;
+      CH c(static_cast<char>(0));
       if (is >> c) {
         self.skip_code_.insert(c);
       } else {
@@ -358,30 +374,72 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY actrie {
 
   template <typename TC, typename TCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load(std::basic_istream<TC, TCTT> &is) {
-    idx_ = read_varint(is);
-    failed_ = read_varint(is);
-    uint32_t mstr_sz = read_varint(is);
+    if (!try_read_varint(is, idx_) || !try_read_varint(is, failed_)) {
+      return false;
+    }
+
+    uint32_t mstr_sz = 0;
+    if (!try_read_varint(is, mstr_sz)) {
+      return false;
+    }
+
+    matched_string_.clear();
     if (mstr_sz > 0) {
-      matched_string_.resize(mstr_sz);
-      // readsome 只读取 get area，对文件流可能少读；用 read 语义才是完整的反序列化
-      is.read(&matched_string_[0], static_cast<std::streamsize>(mstr_sz));
+      // readsome 只读取 get area，对文件流可能少读；分块按 read 语义读取并防止畸形长度触发超大预分配
+      static constexpr size_t kReadChunkSize = 4096;
+      size_t remaining = static_cast<size_t>(mstr_sz);
+      while (remaining > 0) {
+        size_t chunk = remaining < kReadChunkSize ? remaining : kReadChunkSize;
+        size_t old_size = matched_string_.size();
+        matched_string_.resize(old_size + chunk);
+        is.read(&matched_string_[old_size], static_cast<std::streamsize>(chunk));
+        if (!is || static_cast<size_t>(is.gcount()) != chunk) {
+          matched_string_.clear();
+          return false;
+        }
+        remaining -= chunk;
+      }
     }
 
     next_.clear();
-    uint32_t next_sz = read_varint(is);
+    uint32_t next_sz = 0;
+    if (!try_read_varint(is, next_sz)) {
+      return false;
+    }
     for (uint32_t i = 0; i < next_sz; ++i) {
-      std::pair<char_t, uint32_t> p;
+      char_t key(static_cast<char>(0));
+      uint32_t next_idx = 0;
       // 边的 key 也是原始字节，1 字节类型必须原样读取，避免空白字符被跳过
       if (1 == sizeof(char_t)) {
         typename std::basic_istream<TC, TCTT>::int_type ic = is.get();
-        p.first = static_cast<char_t>(std::char_traits<TC>::to_char_type(ic));
+        if (std::char_traits<TC>::eq_int_type(ic, std::char_traits<TC>::eof())) {
+          return false;
+        }
+        key = static_cast<char_t>(std::char_traits<TC>::to_char_type(ic));
       } else {
-        is >> p.first;
+        if (!(is >> key)) {
+          return false;
+        }
       }
-      p.second = read_varint(is);
-      next_.insert(std::make_pair(p.first, p.second));
+      if (!try_read_varint(is, next_idx)) {
+        return false;
+      }
+      next_.insert(std::make_pair(key, next_idx));
     }
 
+    return true;
+  }
+
+  bool validate_loaded_node(uint32_t expected_idx, uint32_t node_count) const {
+    if (idx_ != expected_idx || failed_ >= node_count) {
+      return false;
+    }
+    using iter_type = typename std::map<char_t, uint32_t>::const_iterator;
+    for (iter_type iter = next_.begin(); iter != next_.end(); ++iter) {
+      if (iter->second >= node_count) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -750,6 +808,7 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
   void reset() {
     storage_.clear();
     trie_type::create(storage_);
+    is_inited_ = false;
   }
 
   /**
@@ -858,12 +917,31 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
   /**
    * 读取 ac_automation::dump() 导出的数据并重建自动机
    * @param is 输入流
-   * @return 成功返回true，流或数据格式非法时返回false
+   * @return 成功返回true，流或数据格式非法时返回false（失败时保持原有状态不变）
    * @note dump() 导出的失败指针随数据一同存储，load 后自动机处于已初始化状态，
    *       无需再触发 init()
    */
   template <typename TC, typename TCTT>
   ATFRAMEWORK_UTILS_API_HEAD_ONLY bool load(std::basic_istream<TC, TCTT> &is) {
+    auto parse_uint32_decimal = [](const string_t &text, size_t offset, uint32_t &out) -> bool {
+      if (offset >= text.size()) {
+        return false;
+      }
+      uint32_t value = 0;
+      for (size_t i = offset; i < text.size(); ++i) {
+        if (text[i] < '0' || text[i] > '9') {
+          return false;
+        }
+        uint32_t digit = static_cast<uint32_t>(text[i] - '0');
+        if (value > (std::numeric_limits<uint32_t>::max() - digit) / 10) {
+          return false;
+        }
+        value = value * 10 + digit;
+      }
+      out = value;
+      return true;
+    };
+
     string_t line;
     // magic: "ACAUTOMATION <sizeof(char_t)>"，行尾可能是 "\r\n"
     if (!std::getline(is, line)) {
@@ -879,25 +957,16 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
 
     const char kMagic[] = "ACAUTOMATION ";
     const size_t kMagicSize = sizeof(kMagic) - 1;
-    if (0 != line.compare(0, kMagicSize, kMagic) || line.size() <= kMagicSize) {
+    if (0 != line.compare(0, kMagicSize, kMagic)) {
       return false;
     }
     uint32_t char_size = 0;
-    {
-      uint32_t parsed = 0;
-      for (size_t i = kMagicSize; i < line.size(); ++i) {
-        if (line[i] < '0' || line[i] > '9') {
-          return false;
-        }
-        parsed = parsed * 10 + static_cast<uint32_t>(line[i] - '0');
-      }
-      char_size = parsed;
-    }
-    if (static_cast<size_t>(char_size) != sizeof(char_t)) {
+    if (!parse_uint32_decimal(line, kMagicSize, char_size) || static_cast<size_t>(char_size) != sizeof(char_t)) {
       return false;
     }
 
     // 可选行 "nocase 1"，随后必为 "node <N>"
+    bool new_no_case = false;
     uint32_t node_count = 0;
     bool got_node_count = false;
     while (!got_node_count && std::getline(is, line)) {
@@ -908,69 +977,56 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY ac_automation {
       line.erase(line_size);
 
       if (line.size() > 7 && 0 == line.compare(0, 7, "nocase ")) {
-        is_no_case_ = ('0' != line[7]);
+        new_no_case = ('0' != line[7]);
         continue;
       }
 
       const char kNodePrefix[] = "node ";
       const size_t kNodePrefixSize = sizeof(kNodePrefix) - 1;
-      if (0 != line.compare(0, kNodePrefixSize, kNodePrefix) || line.size() <= kNodePrefixSize) {
+      if (0 != line.compare(0, kNodePrefixSize, kNodePrefix)) {
         return false;
       }
-      node_count = 0;
-      for (size_t i = kNodePrefixSize; i < line.size(); ++i) {
-        if (line[i] < '0' || line[i] > '9') {
-          return false;
-        }
-        node_count = node_count * 10 + static_cast<uint32_t>(line[i] - '0');
+      if (!parse_uint32_decimal(line, kNodePrefixSize, node_count)) {
+        return false;
       }
       got_node_count = true;
     }
-    if (!got_node_count) {
+    // 合法自动机至少包含根节点 0，且 write_varint 最大仅支持 < 2^30 的索引
+    if (!got_node_count || 0 == node_count || node_count >= (1U << 30)) {
       return false;
     }
 
     // dump() 在 "node <N>" 后写了一个空行（"\r\n"）再输出二进制数据
-    if (!std::getline(is, line) || !line.empty()) {
-      if (!line.empty()) {
-        // 宽字符流下空行内容可能是 "\r"，仍然视为空行
-        bool blank = true;
-        for (size_t i = 0; i < line.size(); ++i) {
-          if ('\r' != line[i] && '\n' != line[i]) {
-            blank = false;
-            break;
-          }
-        }
-        if (!blank) {
-          return false;
-        }
-      } else if (!is) {
+    if (!std::getline(is, line)) {
+      return false;
+    }
+    for (size_t i = 0; i < line.size(); ++i) {
+      if ('\r' != line[i] && '\n' != line[i]) {
         return false;
       }
     }
 
     // skip 字符集位图（1 字节类型为 32 字节原始数据）
-    if (!(is >> skip_charset_)) {
+    skip_set_t new_skip_charset;
+    if (!(is >> new_skip_charset)) {
       return false;
     }
 
-    // 节点 0 已在构造时创建，其余节点按序重建；idx_ 由数据本身恢复
+    // 先反序列化到临时容器并逐节点校验，全部成功后原子替换，避免残留旧状态或半成品破坏实例
+    storage_t new_storage;
     for (uint32_t i = 0; i < node_count; ++i) {
-      typename trie_type::ptr_type node;
-      if (0 == i) {
-        if (storage_.empty()) {
-          trie_type::create(storage_);
-        }
-        node = storage_[0];
-      } else {
-        node = trie_type::create(storage_);
+      if (!is) {
+        return false;
       }
-
-      if (!node || !node->load(is)) {
+      typename trie_type::ptr_type node = trie_type::create(new_storage);
+      if (!node || !node->load(is) || !node->validate_loaded_node(i, node_count)) {
         return false;
       }
     }
 
+    storage_.swap(new_storage);
+    skip_charset_ = std::move(new_skip_charset);
+    is_no_case_ = new_no_case;
     is_inited_ = true;
     return true;
   }

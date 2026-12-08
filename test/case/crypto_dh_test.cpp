@@ -1028,12 +1028,17 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
     // Null / empty / wrong-length peer public key must fail encapsulation via read_public(..., &bad_ciphertext).
     std::vector<unsigned char> bad_ciphertext;
     std::vector<unsigned char> bad_secret;
+    CASE_EXPECT_FALSE(public_key.empty());
+    CASE_EXPECT_FALSE(ciphertext.empty());
+    CASE_EXPECT_FALSE(responder_secret.empty());
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInvalidParam,
                    responder_dh.read_public(nullptr, public_key.size(), &bad_ciphertext));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInvalidParam,
                    responder_dh.read_public(public_key.data(), 0, &bad_ciphertext));
-    CASE_EXPECT_NE(atfw::util::crypto::dh::error_code_t::kOk,
-                   responder_dh.read_public(public_key.data(), public_key.size() - 1, &bad_ciphertext));
+    if (!public_key.empty()) {
+      CASE_EXPECT_NE(atfw::util::crypto::dh::error_code_t::kOk,
+                     responder_dh.read_public(public_key.data(), public_key.size() - 1, &bad_ciphertext));
+    }
     std::vector<unsigned char> oversized_public_key = public_key;
     oversized_public_key.push_back(0x00);
     CASE_EXPECT_NE(atfw::util::crypto::dh::error_code_t::kOk,
@@ -1044,32 +1049,40 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
                    initiator_dh.calc_secret(bad_secret, nullptr, ciphertext.size()));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInvalidParam,
                    initiator_dh.calc_secret(bad_secret, ciphertext.data(), 0));
-    CASE_EXPECT_NE(atfw::util::crypto::dh::error_code_t::kOk,
-                   initiator_dh.calc_secret(bad_secret, ciphertext.data(), ciphertext.size() - 1));
+    if (!ciphertext.empty()) {
+      CASE_EXPECT_NE(atfw::util::crypto::dh::error_code_t::kOk,
+                     initiator_dh.calc_secret(bad_secret, ciphertext.data(), ciphertext.size() - 1));
+    }
     std::vector<unsigned char> oversized_ciphertext = ciphertext;
     oversized_ciphertext.push_back(0x00);
     CASE_EXPECT_NE(atfw::util::crypto::dh::error_code_t::kOk,
                    initiator_dh.calc_secret(bad_secret, oversized_ciphertext.data(), oversized_ciphertext.size()));
 
     // Tampered valid-length ciphertext: either fails or yields a DIFFERENT secret (FIPS 203 implicit rejection).
-    std::vector<unsigned char> tampered_head = ciphertext;
-    tampered_head[0] ^= 0xFF;
-    std::vector<unsigned char> tampered_head_secret;
-    atfw::util::crypto::dh::error_code_t head_result =
-        initiator_dh.calc_secret(tampered_head_secret, tampered_head.data(), tampered_head.size());
-    if (atfw::util::crypto::dh::error_code_t::kOk == head_result) {
-      CASE_EXPECT_EQ(responder_secret.size(), tampered_head_secret.size());
-      CASE_EXPECT_NE(0, memcmp(responder_secret.data(), tampered_head_secret.data(), responder_secret.size()));
-    }
+    if (!ciphertext.empty()) {
+      std::vector<unsigned char> tampered_head = ciphertext;
+      tampered_head[0] ^= 0xFF;
+      std::vector<unsigned char> tampered_head_secret;
+      atfw::util::crypto::dh::error_code_t head_result =
+          initiator_dh.calc_secret(tampered_head_secret, tampered_head.data(), tampered_head.size());
+      if (atfw::util::crypto::dh::error_code_t::kOk == head_result) {
+        CASE_EXPECT_EQ(responder_secret.size(), tampered_head_secret.size());
+        if (responder_secret.size() == tampered_head_secret.size() && !responder_secret.empty()) {
+          CASE_EXPECT_NE(0, memcmp(responder_secret.data(), tampered_head_secret.data(), responder_secret.size()));
+        }
+      }
 
-    std::vector<unsigned char> tampered_tail = ciphertext;
-    tampered_tail.back() ^= 0x01;
-    std::vector<unsigned char> tampered_tail_secret;
-    atfw::util::crypto::dh::error_code_t tail_result =
-        initiator_dh.calc_secret(tampered_tail_secret, tampered_tail.data(), tampered_tail.size());
-    if (atfw::util::crypto::dh::error_code_t::kOk == tail_result) {
-      CASE_EXPECT_EQ(responder_secret.size(), tampered_tail_secret.size());
-      CASE_EXPECT_NE(0, memcmp(responder_secret.data(), tampered_tail_secret.data(), responder_secret.size()));
+      std::vector<unsigned char> tampered_tail = ciphertext;
+      tampered_tail[tampered_tail.size() - 1] ^= 0x01;
+      std::vector<unsigned char> tampered_tail_secret;
+      atfw::util::crypto::dh::error_code_t tail_result =
+          initiator_dh.calc_secret(tampered_tail_secret, tampered_tail.data(), tampered_tail.size());
+      if (atfw::util::crypto::dh::error_code_t::kOk == tail_result) {
+        CASE_EXPECT_EQ(responder_secret.size(), tampered_tail_secret.size());
+        if (responder_secret.size() == tampered_tail_secret.size() && !responder_secret.empty()) {
+          CASE_EXPECT_NE(0, memcmp(responder_secret.data(), tampered_tail_secret.data(), responder_secret.size()));
+        }
+      }
     }
   }
 
@@ -1098,10 +1111,13 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
                    generic_client_ctx->init(atfw::util::crypto::dh::method_t::kKem));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, generic_client_dh.init(generic_client_ctx));
 
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInitDhReadParam,
-                   generic_client_dh.read_params(switch_params.data(), 4));
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInitDhReadParam,
-                   generic_client_dh.read_params(switch_params.data(), switch_params.size() - 1));
+    CASE_EXPECT_GT(switch_params.size(), static_cast<size_t>(4));
+    if (switch_params.size() > 4) {
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInitDhReadParam,
+                     generic_client_dh.read_params(switch_params.data(), 4));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInitDhReadParam,
+                     generic_client_dh.read_params(switch_params.data(), switch_params.size() - 1));
+    }
 
     unsigned char truncated_public[1] = {0x00};
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kInvalidParam,
@@ -1135,50 +1151,53 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, hybrid_initiator.make_params(hybrid_params));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, hybrid_initiator.make_public(hybrid_ek));
     CASE_EXPECT_EQ(static_cast<size_t>(1184 + 32), hybrid_ek.size());
+    if (static_cast<size_t>(1184 + 32) == hybrid_ek.size()) {
+      // Encapsulate against the ML-KEM-768 prefix (first 1184 bytes).
+      std::vector<unsigned char> mlkem_ct;
+      std::vector<unsigned char> mlkem_ss;
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     mlkem_responder.read_public(hybrid_ek.data(), 1184, &mlkem_ct));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, mlkem_responder.calc_secret(mlkem_ss));
+      CASE_EXPECT_EQ(static_cast<size_t>(1088), mlkem_ct.size());
+      CASE_EXPECT_EQ(static_cast<size_t>(32), mlkem_ss.size());
 
-    // Encapsulate against the ML-KEM-768 prefix (first 1184 bytes).
-    std::vector<unsigned char> mlkem_ct;
-    std::vector<unsigned char> mlkem_ss;
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
-                   mlkem_responder.read_public(hybrid_ek.data(), 1184, &mlkem_ct));
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, mlkem_responder.calc_secret(mlkem_ss));
-    CASE_EXPECT_EQ(static_cast<size_t>(1088), mlkem_ct.size());
-    CASE_EXPECT_EQ(static_cast<size_t>(32), mlkem_ss.size());
+      // Derive X25519 against the 32-byte X25519 suffix (framed with 1-byte length prefix for dh::read_public).
+      std::vector<unsigned char> x25519_params;
+      std::vector<unsigned char> x25519_pub_framed;
+      std::vector<unsigned char> x25519_ss;
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, x25519_responder.make_params(x25519_params));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, x25519_responder.make_public(x25519_pub_framed));
+      CASE_EXPECT_EQ(static_cast<size_t>(33), x25519_pub_framed.size());
+      if (static_cast<size_t>(33) == x25519_pub_framed.size()) {
+        CASE_EXPECT_EQ(static_cast<unsigned char>(32), x25519_pub_framed[0]);
 
-    // Derive X25519 against the 32-byte X25519 suffix (framed with 1-byte length prefix for dh::read_public).
-    std::vector<unsigned char> x25519_params;
-    std::vector<unsigned char> x25519_pub_framed;
-    std::vector<unsigned char> x25519_ss;
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, x25519_responder.make_params(x25519_params));
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, x25519_responder.make_public(x25519_pub_framed));
-    CASE_EXPECT_EQ(static_cast<size_t>(33), x25519_pub_framed.size());
-    CASE_EXPECT_EQ(static_cast<unsigned char>(32), x25519_pub_framed[0]);
+        std::vector<unsigned char> peer_x25519_framed(33);
+        peer_x25519_framed[0] = 32;
+        memcpy(peer_x25519_framed.data() + 1, hybrid_ek.data() + 1184, 32);
+        CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                       x25519_responder.read_public(peer_x25519_framed.data(), peer_x25519_framed.size()));
+        CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, x25519_responder.calc_secret(x25519_ss));
+        CASE_EXPECT_EQ(static_cast<size_t>(32), x25519_ss.size());
 
-    std::vector<unsigned char> peer_x25519_framed(33);
-    peer_x25519_framed[0] = 32;
-    memcpy(peer_x25519_framed.data() + 1, hybrid_ek.data() + 1184, 32);
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
-                   x25519_responder.read_public(peer_x25519_framed.data(), peer_x25519_framed.size()));
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, x25519_responder.calc_secret(x25519_ss));
-    CASE_EXPECT_EQ(static_cast<size_t>(32), x25519_ss.size());
+        // Assemble hybrid ciphertext = MLKEM768.ct || X25519.pk and decapsulate with native hybrid KEM.
+        std::vector<unsigned char> composed_ct;
+        composed_ct.reserve(mlkem_ct.size() + 32);
+        composed_ct.insert(composed_ct.end(), mlkem_ct.begin(), mlkem_ct.end());
+        composed_ct.insert(composed_ct.end(), x25519_pub_framed.begin() + 1, x25519_pub_framed.end());
 
-    // Assemble hybrid ciphertext = MLKEM768.ct || X25519.pk and decapsulate with native hybrid KEM.
-    std::vector<unsigned char> composed_ct;
-    composed_ct.reserve(mlkem_ct.size() + 32);
-    composed_ct.insert(composed_ct.end(), mlkem_ct.begin(), mlkem_ct.end());
-    composed_ct.insert(composed_ct.end(), x25519_pub_framed.begin() + 1, x25519_pub_framed.end());
+        std::vector<unsigned char> expected_hybrid_ss;
+        expected_hybrid_ss.reserve(64);
+        expected_hybrid_ss.insert(expected_hybrid_ss.end(), mlkem_ss.begin(), mlkem_ss.end());
+        expected_hybrid_ss.insert(expected_hybrid_ss.end(), x25519_ss.begin(), x25519_ss.end());
 
-    std::vector<unsigned char> expected_hybrid_ss;
-    expected_hybrid_ss.reserve(64);
-    expected_hybrid_ss.insert(expected_hybrid_ss.end(), mlkem_ss.begin(), mlkem_ss.end());
-    expected_hybrid_ss.insert(expected_hybrid_ss.end(), x25519_ss.begin(), x25519_ss.end());
-
-    std::vector<unsigned char> actual_hybrid_ss;
-    CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
-                   hybrid_initiator.calc_secret(actual_hybrid_ss, composed_ct.data(), composed_ct.size()));
-    CASE_EXPECT_EQ(expected_hybrid_ss.size(), actual_hybrid_ss.size());
-    if (expected_hybrid_ss.size() == actual_hybrid_ss.size()) {
-      CASE_EXPECT_EQ(0, memcmp(expected_hybrid_ss.data(), actual_hybrid_ss.data(), expected_hybrid_ss.size()));
+        std::vector<unsigned char> actual_hybrid_ss;
+        CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                       hybrid_initiator.calc_secret(actual_hybrid_ss, composed_ct.data(), composed_ct.size()));
+        CASE_EXPECT_EQ(expected_hybrid_ss.size(), actual_hybrid_ss.size());
+        if (expected_hybrid_ss.size() == actual_hybrid_ss.size() && !expected_hybrid_ss.empty()) {
+          CASE_EXPECT_EQ(0, memcmp(expected_hybrid_ss.data(), actual_hybrid_ss.data(), expected_hybrid_ss.size()));
+        }
+      }
     }
   }
 
@@ -1196,12 +1215,16 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, initiator.make_params(params));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, initiator.make_public(public_key));
     CASE_EXPECT_EQ(static_cast<size_t>(65 + 1184), public_key.size());
-    CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), public_key[0]);
+    if (!public_key.empty()) {
+      CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), public_key[0]);
+    }
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
                    responder.read_public(public_key.data(), public_key.size(), &ciphertext));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, responder.calc_secret(secret));
     CASE_EXPECT_EQ(static_cast<size_t>(65 + 1088), ciphertext.size());
-    CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), ciphertext[0]);
+    if (!ciphertext.empty()) {
+      CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), ciphertext[0]);
+    }
   }
 
   if (crypto_dh_test_has_kem("secp384r1mlkem1024")) {
@@ -1218,12 +1241,16 @@ CASE_TEST(crypto_dh, kem_alias_and_errors) {
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, initiator.make_params(params));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, initiator.make_public(public_key));
     CASE_EXPECT_EQ(static_cast<size_t>(97 + 1568), public_key.size());
-    CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), public_key[0]);
+    if (!public_key.empty()) {
+      CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), public_key[0]);
+    }
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
                    responder.read_public(public_key.data(), public_key.size(), &ciphertext));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, responder.calc_secret(secret));
     CASE_EXPECT_EQ(static_cast<size_t>(97 + 1568), ciphertext.size());
-    CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), ciphertext[0]);
+    if (!ciphertext.empty()) {
+      CASE_EXPECT_EQ(static_cast<unsigned char>(0x04), ciphertext[0]);
+    }
   }
 }
 

@@ -1881,12 +1881,12 @@ static bool kem_has_self_private_key(const kem_algorithm_info_t &info, const dh:
 #    endif
 }
 
-static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_t &kem_info,
-                                             dh::dh_context_t &dh_context, std::vector<unsigned char> &public_key) {
-  public_key.clear();
-  clear_kem_context(dh_context);
-
 #    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
+// OpenSSL 3.5+ (and 3.0+ KEM providers): native EVP_PKEY_KEM handles both pure FIPS 203
+// ML-KEM and RFC 10024 hybrid wire/secret concatenation directly.
+static dh::error_code_t kem_generate_keypair_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                     dh::dh_context_t &dh_context,
+                                                     std::vector<unsigned char> &public_key) {
   openssl_raii<EVP_PKEY_CTX> keygen_ctx{EVP_PKEY_CTX_new_from_name(nullptr, kem_info.openssl_name, nullptr)};
   if (nullptr == keygen_ctx.get() || EVP_PKEY_keygen_init(keygen_ctx.get()) <= 0) {
     return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
@@ -1898,6 +1898,7 @@ static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_
     return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
   }
 
+  // Export raw wire-format encapsulation key (pure ek, or hybrid concatenation per RFC 10024).
   unsigned char *encoded_pub = nullptr;
   size_t encoded_pub_size = EVP_PKEY_get1_encoded_public_key(pkey, &encoded_pub);
   if (nullptr == encoded_pub || encoded_pub_size != kem_info.public_key_size) {
@@ -1913,14 +1914,82 @@ static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_
   dh_context.openssl_kem_pkey_ = pkey;
   dh_context.kem_self_public_key_ = public_key;
   return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
+
+static dh::error_code_t kem_encapsulate_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                const unsigned char *peer_public_key, size_t peer_public_key_size,
+                                                std::vector<unsigned char> &ciphertext,
+                                                std::vector<unsigned char> &shared_secret) {
+  // Import peer's raw encapsulation key via OSSL_PKEY_PARAM_PUB_KEY.
+  openssl_raii<EVP_PKEY> peer_pkey{openssl_kem_import_peer_public_key(kem_info, peer_public_key, peer_public_key_size)};
+  if (nullptr == peer_pkey.get()) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhReadKey);
+  }
+
+  openssl_raii<EVP_PKEY_CTX> encap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, peer_pkey.get(), nullptr)};
+  if (nullptr == encap_ctx.get() || EVP_PKEY_encapsulate_init(encap_ctx.get(), nullptr) <= 0) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  // Query output sizes first and verify they match the expected algorithm wire layout.
+  size_t ct_size = 0;
+  size_t ss_size = 0;
+  if (EVP_PKEY_encapsulate(encap_ctx.get(), nullptr, &ct_size, nullptr, &ss_size) <= 0 ||
+      ct_size != kem_info.ciphertext_size || ss_size != kem_info.shared_secret_size) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  ciphertext.resize(ct_size, 0);
+  shared_secret.resize(ss_size, 0);
+  if (EVP_PKEY_encapsulate(encap_ctx.get(), ciphertext.data(), &ct_size, shared_secret.data(), &ss_size) <= 0 ||
+      ct_size != kem_info.ciphertext_size || ss_size != kem_info.shared_secret_size) {
+    ciphertext.clear();
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+  ciphertext.resize(ct_size);
+  shared_secret.resize(ss_size);
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
+
+static dh::error_code_t kem_decapsulate_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                dh::dh_context_t &dh_context, const unsigned char *ciphertext,
+                                                size_t ciphertext_size, std::vector<unsigned char> &shared_secret) {
+  openssl_raii<EVP_PKEY_CTX> decap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, dh_context.openssl_kem_pkey_, nullptr)};
+  if (nullptr == decap_ctx.get() || EVP_PKEY_decapsulate_init(decap_ctx.get(), nullptr) <= 0) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  // Query shared-secret size before decapsulating; FIPS 203 implicit rejection returns a pseudorandom secret on tamper.
+  size_t ss_size = 0;
+  if (EVP_PKEY_decapsulate(decap_ctx.get(), nullptr, &ss_size, ciphertext, ciphertext_size) <= 0 ||
+      ss_size != kem_info.shared_secret_size) {
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+
+  shared_secret.resize(ss_size, 0);
+  if (EVP_PKEY_decapsulate(decap_ctx.get(), shared_secret.data(), &ss_size, ciphertext, ciphertext_size) <= 0 ||
+      ss_size != kem_info.shared_secret_size) {
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+  }
+  shared_secret.resize(ss_size);
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
 
 #    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+// BoringSSL <openssl/mlkem.h>: composes ML-KEM-768/1024 with X25519 or NIST ECDH
+// according to RFC 10024 slice ordering (`classical_first` = false for X25519MLKEM768, true for P-256/P-384).
+static dh::error_code_t kem_generate_keypair_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                     dh::dh_context_t &dh_context,
+                                                     std::vector<unsigned char> &public_key) {
   public_key.resize(kem_info.public_key_size, 0);
   unsigned char *pq_pub_ptr =
       kem_info.classical_first ? (public_key.data() + kem_info.classical_public_size) : public_key.data();
   unsigned char *classical_pub_ptr =
       kem_info.classical_first ? public_key.data() : (public_key.data() + kem_info.pq_public_size);
 
+  // Generate post-quantum ML-KEM keypair.
   bool pq_generated = false;
 #      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
   if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set) {
@@ -1942,6 +2011,7 @@ static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_
     return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
   }
 
+  // Generate classical ECDH component for hybrid KEMs (X25519 direct API or NIST curve via EVP_PKEY).
   if (kem_info.classical_public_size > 0) {
 #      ifdef NID_X25519
     if (NID_X25519 == kem_info.classical_ec_nid) {
@@ -1961,96 +2031,14 @@ static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_
 
   dh_context.kem_self_public_key_ = public_key;
   return setup_errorno(self, 0, dh::error_code_t::kOk);
-
-#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
-  int rank = libressl_mlkem_rank(kem_info.pq_param_set);
-  if (0 == rank) {
-    return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
-  }
-
-  MLKEM_private_key *priv = MLKEM_private_key_new(rank);
-  if (nullptr == priv) {
-    return setup_errorno(self, 0, dh::error_code_t::kMalloc);
-  }
-
-  uint8_t *raw_pq_pub = nullptr;
-  size_t raw_pq_pub_size = 0;
-  if (1 != MLKEM_generate_key(priv, &raw_pq_pub, &raw_pq_pub_size, nullptr, nullptr) || nullptr == raw_pq_pub ||
-      raw_pq_pub_size != kem_info.pq_public_size) {
-    if (nullptr != raw_pq_pub) {
-      std::free(raw_pq_pub);
-    }
-    MLKEM_private_key_free(priv);
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
-  }
-
-  public_key.resize(kem_info.public_key_size, 0);
-  unsigned char *pq_pub_ptr =
-      kem_info.classical_first ? (public_key.data() + kem_info.classical_public_size) : public_key.data();
-  unsigned char *classical_pub_ptr =
-      kem_info.classical_first ? public_key.data() : (public_key.data() + kem_info.pq_public_size);
-  memcpy(pq_pub_ptr, raw_pq_pub, raw_pq_pub_size);
-  std::free(raw_pq_pub);
-  dh_context.libressl_kem_priv_ = priv;
-
-  if (kem_info.classical_public_size > 0) {
-    if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size,
-                                     dh_context.openssl_kem_pkey_, classical_pub_ptr)) {
-      public_key.clear();
-      clear_kem_context(dh_context);
-      return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
-    }
-  }
-
-  dh_context.kem_self_public_key_ = public_key;
-  return setup_errorno(self, 0, dh::error_code_t::kOk);
-#    endif
 }
 
-static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &kem_info,
-                                        const unsigned char *peer_public_key, size_t peer_public_key_size,
-                                        std::vector<unsigned char> &ciphertext,
-                                        std::vector<unsigned char> &shared_secret) {
-  ciphertext.clear();
-  shared_secret.clear();
-  if (nullptr == peer_public_key || 0 == peer_public_key_size) {
-    return setup_errorno(self, 0, dh::error_code_t::kInvalidParam);
-  }
-  if (peer_public_key_size != kem_info.public_key_size) {
-    return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
-  }
-
-#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
-  openssl_raii<EVP_PKEY> peer_pkey{openssl_kem_import_peer_public_key(kem_info, peer_public_key, peer_public_key_size)};
-  if (nullptr == peer_pkey.get()) {
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhReadKey);
-  }
-
-  openssl_raii<EVP_PKEY_CTX> encap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, peer_pkey.get(), nullptr)};
-  if (nullptr == encap_ctx.get() || EVP_PKEY_encapsulate_init(encap_ctx.get(), nullptr) <= 0) {
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-  }
-
-  size_t ct_size = 0;
-  size_t ss_size = 0;
-  if (EVP_PKEY_encapsulate(encap_ctx.get(), nullptr, &ct_size, nullptr, &ss_size) <= 0 ||
-      ct_size != kem_info.ciphertext_size || ss_size != kem_info.shared_secret_size) {
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-  }
-
-  ciphertext.resize(ct_size, 0);
-  shared_secret.resize(ss_size, 0);
-  if (EVP_PKEY_encapsulate(encap_ctx.get(), ciphertext.data(), &ct_size, shared_secret.data(), &ss_size) <= 0 ||
-      ct_size != kem_info.ciphertext_size || ss_size != kem_info.shared_secret_size) {
-    ciphertext.clear();
-    secure_clear_vector(shared_secret);
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-  }
-  ciphertext.resize(ct_size);
-  shared_secret.resize(ss_size);
-  return setup_errorno(self, 0, dh::error_code_t::kOk);
-
-#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+static dh::error_code_t kem_encapsulate_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                const unsigned char *peer_public_key, size_t peer_public_key_size,
+                                                std::vector<unsigned char> &ciphertext,
+                                                std::vector<unsigned char> &shared_secret) {
+  COMPILER_UNUSED(peer_public_key_size);
+  // Partition peer encapsulation key and output buffers per RFC 10024 component ordering.
   const unsigned char *peer_pq_pub =
       kem_info.classical_first ? (peer_public_key + kem_info.classical_public_size) : peer_public_key;
   const unsigned char *peer_classical_pub =
@@ -2067,6 +2055,7 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
   unsigned char *classical_ss_ptr =
       kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
 
+  // Parse and encapsulate against the ML-KEM component.
   CBS cbs;
   CBS_init(&cbs, peer_pq_pub, kem_info.pq_public_size);
   bool pq_encapped = false;
@@ -2100,6 +2089,7 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
     return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
   }
 
+  // Perform ephemeral classical ECDH for hybrid algorithms and cleanse ephemeral private material.
   if (kem_info.classical_public_size > 0) {
 #      ifdef NID_X25519
     if (NID_X25519 == kem_info.classical_ec_nid) {
@@ -2128,8 +2118,127 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
     }
   }
   return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
+
+static dh::error_code_t kem_decapsulate_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                dh::dh_context_t &dh_context, const unsigned char *ciphertext,
+                                                size_t ciphertext_size, std::vector<unsigned char> &shared_secret) {
+  COMPILER_UNUSED(ciphertext_size);
+  // Partition peer ciphertext and shared-secret output buffers per RFC 10024 component ordering.
+  const unsigned char *pq_ct = kem_info.classical_first ? (ciphertext + kem_info.classical_public_size) : ciphertext;
+  const unsigned char *classical_ct =
+      kem_info.classical_first ? ciphertext : (ciphertext + kem_info.pq_ciphertext_size);
+
+  shared_secret.resize(kem_info.shared_secret_size, 0);
+  unsigned char *pq_ss_ptr =
+      kem_info.classical_first ? (shared_secret.data() + kem_info.classical_secret_size) : shared_secret.data();
+  unsigned char *classical_ss_ptr =
+      kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
+
+  // Decapsulate post-quantum ML-KEM ciphertext component.
+  bool pq_decapped = false;
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
+  if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set && dh_context.boringssl_mlkem768_priv_) {
+    if (1 != MLKEM768_decap(pq_ss_ptr, pq_ct, kem_info.pq_ciphertext_size, dh_context.boringssl_mlkem768_priv_.get())) {
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+    }
+    pq_decapped = true;
+  }
+#      endif
+#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
+  if (ml_kem_param_set_t::kMlKem1024 == kem_info.pq_param_set && dh_context.boringssl_mlkem1024_priv_) {
+    if (1 !=
+        MLKEM1024_decap(pq_ss_ptr, pq_ct, kem_info.pq_ciphertext_size, dh_context.boringssl_mlkem1024_priv_.get())) {
+      secure_clear_vector(shared_secret);
+      return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+    }
+    pq_decapped = true;
+  }
+#      endif
+  if (!pq_decapped) {
+    secure_clear_vector(shared_secret);
+    return setup_errorno(self, 0, dh::error_code_t::kNotInited);
+  }
+
+  // Derive classical ECDH shared secret component for hybrid KEMs.
+  if (kem_info.classical_public_size > 0) {
+#      ifdef NID_X25519
+    if (NID_X25519 == kem_info.classical_ec_nid) {
+      if (1 != X25519(classical_ss_ptr, dh_context.boringssl_x25519_priv_, classical_ct)) {
+        secure_clear_vector(shared_secret);
+        return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
+      }
+    } else
+#      endif
+    {
+      if (!kem_classical_ecdh_derive(kem_info.classical_ec_nid, dh_context.openssl_kem_pkey_, classical_ct,
+                                     kem_info.classical_public_size, kem_info.classical_secret_size,
+                                     classical_ss_ptr)) {
+        secure_clear_vector(shared_secret);
+        return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
+      }
+    }
+  }
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
 
 #    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
+// LibreSSL 4.2+ <openssl/mlkem.h>: opaque rank-based ML-KEM API allocates output buffers via
+// malloc (caller must cleanse secrets and release with std::free) and pairs with EVP_PKEY ECDH.
+static dh::error_code_t kem_generate_keypair_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                     dh::dh_context_t &dh_context,
+                                                     std::vector<unsigned char> &public_key) {
+  int rank = libressl_mlkem_rank(kem_info.pq_param_set);
+  if (0 == rank) {
+    return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
+  }
+
+  MLKEM_private_key *priv = MLKEM_private_key_new(rank);
+  if (nullptr == priv) {
+    return setup_errorno(self, 0, dh::error_code_t::kMalloc);
+  }
+
+  // Generate post-quantum keypair and copy heap-allocated raw encapsulation key into public_key.
+  uint8_t *raw_pq_pub = nullptr;
+  size_t raw_pq_pub_size = 0;
+  if (1 != MLKEM_generate_key(priv, &raw_pq_pub, &raw_pq_pub_size, nullptr, nullptr) || nullptr == raw_pq_pub ||
+      raw_pq_pub_size != kem_info.pq_public_size) {
+    if (nullptr != raw_pq_pub) {
+      std::free(raw_pq_pub);
+    }
+    MLKEM_private_key_free(priv);
+    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+  }
+
+  public_key.resize(kem_info.public_key_size, 0);
+  unsigned char *pq_pub_ptr =
+      kem_info.classical_first ? (public_key.data() + kem_info.classical_public_size) : public_key.data();
+  unsigned char *classical_pub_ptr =
+      kem_info.classical_first ? public_key.data() : (public_key.data() + kem_info.pq_public_size);
+  memcpy(pq_pub_ptr, raw_pq_pub, raw_pq_pub_size);
+  std::free(raw_pq_pub);
+  dh_context.libressl_kem_priv_ = priv;
+
+  // Generate classical ECDH component for hybrid algorithms.
+  if (kem_info.classical_public_size > 0) {
+    if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size,
+                                     dh_context.openssl_kem_pkey_, classical_pub_ptr)) {
+      public_key.clear();
+      clear_kem_context(dh_context);
+      return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateKey);
+    }
+  }
+
+  dh_context.kem_self_public_key_ = public_key;
+  return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
+
+static dh::error_code_t kem_encapsulate_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                const unsigned char *peer_public_key, size_t peer_public_key_size,
+                                                std::vector<unsigned char> &ciphertext,
+                                                std::vector<unsigned char> &shared_secret) {
+  COMPILER_UNUSED(peer_public_key_size);
   int rank = libressl_mlkem_rank(kem_info.pq_param_set);
   if (0 == rank) {
     return setup_errorno(self, 0, dh::error_code_t::kNotSupport);
@@ -2140,6 +2249,7 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
   const unsigned char *peer_classical_pub =
       kem_info.classical_first ? peer_public_key : (peer_public_key + kem_info.pq_public_size);
 
+  // Parse peer ML-KEM public key and perform post-quantum encapsulation.
   MLKEM_public_key *parsed_pub = MLKEM_public_key_new(rank);
   if (nullptr == parsed_pub) {
     return setup_errorno(self, 0, dh::error_code_t::kMalloc);
@@ -2168,6 +2278,7 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
     return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
   }
 
+  // Copy PQ outputs into RFC 10024 slices and cleanse/free LibreSSL heap buffers.
   ciphertext.resize(kem_info.ciphertext_size, 0);
   shared_secret.resize(kem_info.shared_secret_size, 0);
   unsigned char *pq_ct_ptr =
@@ -2186,6 +2297,7 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
   OPENSSL_cleanse(raw_ss, raw_ss_size);
   std::free(raw_ss);
 
+  // Perform ephemeral classical ECDH for hybrid algorithms.
   if (kem_info.classical_public_size > 0) {
     openssl_raii<EVP_PKEY> ephemeral_pkey{nullptr};
     if (!kem_classical_ecdh_generate(kem_info.classical_ec_nid, kem_info.classical_public_size, ephemeral_pkey.ref(),
@@ -2199,105 +2311,17 @@ static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &ke
   }
 
   return setup_errorno(self, 0, dh::error_code_t::kOk);
-#    endif
 }
 
-static dh::error_code_t kem_decapsulate(dh &self, const kem_algorithm_info_t &kem_info, dh::dh_context_t &dh_context,
-                                        const unsigned char *ciphertext, size_t ciphertext_size,
-                                        std::vector<unsigned char> &shared_secret) {
-  shared_secret.clear();
-  if (nullptr == ciphertext || 0 == ciphertext_size) {
-    return setup_errorno(self, 0, dh::error_code_t::kInvalidParam);
-  }
-  if (!kem_has_self_private_key(kem_info, dh_context)) {
-    return setup_errorno(self, 0, dh::error_code_t::kNotInited);
-  }
-  if (ciphertext_size != kem_info.ciphertext_size) {
-    return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
-  }
-
-#    if defined(CRYPTO_DH_HAS_OPENSSL_EVP_KEM)
-  openssl_raii<EVP_PKEY_CTX> decap_ctx{EVP_PKEY_CTX_new_from_pkey(nullptr, dh_context.openssl_kem_pkey_, nullptr)};
-  if (nullptr == decap_ctx.get() || EVP_PKEY_decapsulate_init(decap_ctx.get(), nullptr) <= 0) {
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-  }
-
-  size_t ss_size = 0;
-  if (EVP_PKEY_decapsulate(decap_ctx.get(), nullptr, &ss_size, ciphertext, ciphertext_size) <= 0 ||
-      ss_size != kem_info.shared_secret_size) {
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-  }
-
-  shared_secret.resize(ss_size, 0);
-  if (EVP_PKEY_decapsulate(decap_ctx.get(), shared_secret.data(), &ss_size, ciphertext, ciphertext_size) <= 0 ||
-      ss_size != kem_info.shared_secret_size) {
-    secure_clear_vector(shared_secret);
-    return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-  }
-  shared_secret.resize(ss_size);
-  return setup_errorno(self, 0, dh::error_code_t::kOk);
-
-#    elif defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM)
+static dh::error_code_t kem_decapsulate_backend(dh &self, const kem_algorithm_info_t &kem_info,
+                                                dh::dh_context_t &dh_context, const unsigned char *ciphertext,
+                                                size_t ciphertext_size, std::vector<unsigned char> &shared_secret) {
+  COMPILER_UNUSED(ciphertext_size);
   const unsigned char *pq_ct = kem_info.classical_first ? (ciphertext + kem_info.classical_public_size) : ciphertext;
   const unsigned char *classical_ct =
       kem_info.classical_first ? ciphertext : (ciphertext + kem_info.pq_ciphertext_size);
 
-  shared_secret.resize(kem_info.shared_secret_size, 0);
-  unsigned char *pq_ss_ptr =
-      kem_info.classical_first ? (shared_secret.data() + kem_info.classical_secret_size) : shared_secret.data();
-  unsigned char *classical_ss_ptr =
-      kem_info.classical_first ? shared_secret.data() : (shared_secret.data() + kem_info.pq_secret_size);
-
-  bool pq_decapped = false;
-#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM768)
-  if (ml_kem_param_set_t::kMlKem768 == kem_info.pq_param_set && dh_context.boringssl_mlkem768_priv_) {
-    if (1 != MLKEM768_decap(pq_ss_ptr, pq_ct, kem_info.pq_ciphertext_size, dh_context.boringssl_mlkem768_priv_.get())) {
-      secure_clear_vector(shared_secret);
-      return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
-    }
-    pq_decapped = true;
-  }
-#      endif
-#      if defined(CRYPTO_DH_HAS_BORINGSSL_MLKEM1024)
-  if (ml_kem_param_set_t::kMlKem1024 == kem_info.pq_param_set && dh_context.boringssl_mlkem1024_priv_) {
-    if (1 !=
-        MLKEM1024_decap(pq_ss_ptr, pq_ct, kem_info.pq_ciphertext_size, dh_context.boringssl_mlkem1024_priv_.get())) {
-      secure_clear_vector(shared_secret);
-      return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
-    }
-    pq_decapped = true;
-  }
-#      endif
-  if (!pq_decapped) {
-    secure_clear_vector(shared_secret);
-    return setup_errorno(self, 0, dh::error_code_t::kNotInited);
-  }
-
-  if (kem_info.classical_public_size > 0) {
-#      ifdef NID_X25519
-    if (NID_X25519 == kem_info.classical_ec_nid) {
-      if (1 != X25519(classical_ss_ptr, dh_context.boringssl_x25519_priv_, classical_ct)) {
-        secure_clear_vector(shared_secret);
-        return setup_errorno(self, 0, dh::error_code_t::kInitDhGenerateSecret);
-      }
-    } else
-#      endif
-    {
-      if (!kem_classical_ecdh_derive(kem_info.classical_ec_nid, dh_context.openssl_kem_pkey_, classical_ct,
-                                     kem_info.classical_public_size, kem_info.classical_secret_size,
-                                     classical_ss_ptr)) {
-        secure_clear_vector(shared_secret);
-        return setup_errorno(self, static_cast<int>(ERR_peek_error()), dh::error_code_t::kInitDhGenerateSecret);
-      }
-    }
-  }
-  return setup_errorno(self, 0, dh::error_code_t::kOk);
-
-#    elif defined(CRYPTO_DH_HAS_LIBRESSL_MLKEM)
-  const unsigned char *pq_ct = kem_info.classical_first ? (ciphertext + kem_info.classical_public_size) : ciphertext;
-  const unsigned char *classical_ct =
-      kem_info.classical_first ? ciphertext : (ciphertext + kem_info.pq_ciphertext_size);
-
+  // Decapsulate post-quantum ML-KEM component and copy/cleanse heap-allocated shared secret.
   uint8_t *raw_ss = nullptr;
   size_t raw_ss_size = 0;
   if (1 != MLKEM_decap(dh_context.libressl_kem_priv_, pq_ct, kem_info.pq_ciphertext_size, &raw_ss, &raw_ss_size) ||
@@ -2319,6 +2343,7 @@ static dh::error_code_t kem_decapsulate(dh &self, const kem_algorithm_info_t &ke
   OPENSSL_cleanse(raw_ss, raw_ss_size);
   std::free(raw_ss);
 
+  // Derive classical ECDH shared secret component for hybrid algorithms.
   if (kem_info.classical_public_size > 0) {
     if (!kem_classical_ecdh_derive(kem_info.classical_ec_nid, dh_context.openssl_kem_pkey_, classical_ct,
                                    kem_info.classical_public_size, kem_info.classical_secret_size, classical_ss_ptr)) {
@@ -2327,7 +2352,48 @@ static dh::error_code_t kem_decapsulate(dh &self, const kem_algorithm_info_t &ke
     }
   }
   return setup_errorno(self, 0, dh::error_code_t::kOk);
+}
 #    endif
+
+// Generate a fresh KEM keypair (clearing any previous state) and export its raw wire encapsulation key.
+static dh::error_code_t kem_generate_keypair(dh &self, const kem_algorithm_info_t &kem_info,
+                                             dh::dh_context_t &dh_context, std::vector<unsigned char> &public_key) {
+  public_key.clear();
+  clear_kem_context(dh_context);
+  return kem_generate_keypair_backend(self, kem_info, dh_context, public_key);
+}
+
+// Validate peer encapsulation key length and encapsulate ciphertext + shared secret using active backend.
+static dh::error_code_t kem_encapsulate(dh &self, const kem_algorithm_info_t &kem_info,
+                                        const unsigned char *peer_public_key, size_t peer_public_key_size,
+                                        std::vector<unsigned char> &ciphertext,
+                                        std::vector<unsigned char> &shared_secret) {
+  ciphertext.clear();
+  shared_secret.clear();
+  if (nullptr == peer_public_key || 0 == peer_public_key_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInvalidParam);
+  }
+  if (peer_public_key_size != kem_info.public_key_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
+  }
+  return kem_encapsulate_backend(self, kem_info, peer_public_key, peer_public_key_size, ciphertext, shared_secret);
+}
+
+// Validate private key presence and ciphertext length, then decapsulate shared secret using active backend.
+static dh::error_code_t kem_decapsulate(dh &self, const kem_algorithm_info_t &kem_info, dh::dh_context_t &dh_context,
+                                        const unsigned char *ciphertext, size_t ciphertext_size,
+                                        std::vector<unsigned char> &shared_secret) {
+  shared_secret.clear();
+  if (nullptr == ciphertext || 0 == ciphertext_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInvalidParam);
+  }
+  if (!kem_has_self_private_key(kem_info, dh_context)) {
+    return setup_errorno(self, 0, dh::error_code_t::kNotInited);
+  }
+  if (ciphertext_size != kem_info.ciphertext_size) {
+    return setup_errorno(self, 0, dh::error_code_t::kInitDhReadKey);
+  }
+  return kem_decapsulate_backend(self, kem_info, dh_context, ciphertext, ciphertext_size, shared_secret);
 }
 #  endif
 }  // namespace

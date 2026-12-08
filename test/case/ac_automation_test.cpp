@@ -234,3 +234,179 @@ CASE_TEST(ac_automation, load_and_dump) {
   actree.dump(fos);
   actree.dump_dot(fdot, nullptr, node_options, edge_options);
 }
+
+namespace {
+template <typename AC>
+static void expect_matches_equal(AC &lhs, AC &rhs, const std::string &content) {
+  typename AC::value_type lhs_res = lhs.match(content);
+  typename AC::value_type rhs_res = rhs.match(content);
+  CASE_EXPECT_EQ(lhs_res.size(), rhs_res.size());
+  size_t count = lhs_res.size() < rhs_res.size() ? lhs_res.size() : rhs_res.size();
+  for (size_t i = 0; i < count; ++i) {
+    CASE_EXPECT_EQ(lhs_res[i].start, rhs_res[i].start);
+    CASE_EXPECT_EQ(lhs_res[i].length, rhs_res[i].length);
+    CASE_EXPECT_TRUE(nullptr != lhs_res[i].keyword && nullptr != rhs_res[i].keyword);
+    if (nullptr != lhs_res[i].keyword && nullptr != rhs_res[i].keyword) {
+      CASE_EXPECT_EQ(*lhs_res[i].keyword, *rhs_res[i].keyword);
+    }
+  }
+}
+}  // namespace
+
+CASE_TEST(ac_automation, dump_load_roundtrip_all_bytes) {
+  atfw::util::string::ac_automation<> origin;
+
+  // Insert 2-byte keywords covering all 256 byte values (including 0x00, 0x09, 0x0A, 0x0D, 0x20 and 0x80..0xFF),
+  // which also produces > 256 nodes so varint encoding exercises whitespace-valued bytes and multi-byte varints.
+  std::string probe;
+  for (size_t code = 0; code < 256; ++code) {
+    std::string kw(2, '\0');
+    kw[0] = static_cast<char>(static_cast<unsigned char>(code));
+    kw[1] = static_cast<char>(static_cast<unsigned char>((code * 37 + 13) & 0xFF));
+    origin.insert_keyword(kw);
+    probe.append(kw);
+    probe.push_back('!');
+  }
+  // Explicitly test whitespace and prefix/failure-link transitions.
+  origin.insert_keyword(std::string("a\tb\nc\rd e", 9));
+  origin.insert_keyword(std::string("b\nc", 3));
+  origin.set_skip(static_cast<char>(0xFE));
+  probe.append("xxa\t");
+  probe.push_back(static_cast<char>(0xFE));
+  probe.append("b\nc\rd eyy");
+
+  std::stringstream dumped(std::ios::in | std::ios::out | std::ios::binary);
+  origin.dump(dumped);
+
+  atfw::util::string::ac_automation<> restored;
+  CASE_EXPECT_FALSE(restored.is_inited());
+  CASE_EXPECT_TRUE(restored.load(dumped));
+  CASE_EXPECT_TRUE(restored.is_inited());
+  CASE_EXPECT_FALSE(restored.is_nocase());
+
+  expect_matches_equal(origin, restored, probe);
+}
+
+CASE_TEST(ac_automation, dump_load_nocase_and_reload_replaces_state) {
+  atfw::util::string::ac_automation<> nocase_src;
+  nocase_src.set_nocase(true);
+  nocase_src.set_skip(' ');
+  nocase_src.insert_keyword("BadWord");
+  nocase_src.insert_keyword("AlphaBeta");
+
+  std::stringstream nocase_dump(std::ios::in | std::ios::out | std::ios::binary);
+  nocase_src.dump(nocase_dump);
+
+  // Target already contains stale keywords/nodes before load().
+  atfw::util::string::ac_automation<> target;
+  target.insert_keyword("stale_one");
+  target.insert_keyword("stale_two");
+  target.insert_keyword("stale_three");
+  CASE_EXPECT_EQ(1, target.match("stale_one").size());
+
+  CASE_EXPECT_TRUE(target.load(nocase_dump));
+  CASE_EXPECT_TRUE(target.is_inited());
+  CASE_EXPECT_TRUE(target.is_nocase());
+  CASE_EXPECT_EQ(0, target.match("stale_one").size());
+  expect_matches_equal(nocase_src, target, "xx b a d w o r d yy ALPHABETA zz");
+
+  // Hot-reload a case-sensitive dictionary without a "nocase" header line into the nocase instance.
+  atfw::util::string::ac_automation<> sensitive_src;
+  sensitive_src.insert_keyword("ExactOnly");
+  std::stringstream sensitive_dump(std::ios::in | std::ios::out | std::ios::binary);
+  sensitive_src.dump(sensitive_dump);
+
+  CASE_EXPECT_TRUE(target.load(sensitive_dump));
+  CASE_EXPECT_TRUE(target.is_inited());
+  CASE_EXPECT_FALSE(target.is_nocase());
+  CASE_EXPECT_EQ(0, target.match("badword").size());
+  CASE_EXPECT_EQ(0, target.match("exactonly").size());
+  CASE_EXPECT_EQ(0, target.match("Exact Only").size());
+  CASE_EXPECT_EQ(1, target.match("ExactOnly").size());
+  expect_matches_equal(sensitive_src, target, "ExactOnly exactonly BadWord");
+}
+
+CASE_TEST(ac_automation, dump_load_utf8_roundtrip) {
+  atfw::util::string::ac_automation<atfw::util::string::utf8_char_t> origin;
+  origin.insert_keyword(U8_LITERALS("艹"));
+  origin.insert_keyword(U8_LITERALS("测试脏字"));
+  origin.insert_keyword(U8_LITERALS("试脏字"));
+  origin.insert_keyword(U8_LITERALS("艹试脏"));
+  origin.set_skip(' ');
+  origin.set_skip('\t');
+  origin.set_skip('\r');
+  origin.set_skip('\n');
+
+  std::stringstream dumped(std::ios::in | std::ios::out | std::ios::binary);
+  origin.dump(dumped);
+
+  atfw::util::string::ac_automation<atfw::util::string::utf8_char_t> restored;
+  restored.insert_keyword("stale_utf8");
+  CASE_EXPECT_TRUE(restored.load(dumped));
+  CASE_EXPECT_TRUE(restored.is_inited());
+
+  std::string input = U8_LITERALS("小册老艹，我干死试测  试脏测  试脏\r\n字艹 试脏 stale_utf8");
+  expect_matches_equal(origin, restored, input);
+}
+
+CASE_TEST(ac_automation, load_rejects_malformed_and_truncated_input) {
+  atfw::util::string::ac_automation<> src;
+  src.set_nocase(true);
+  src.set_skip(' ');
+  src.insert_keyword("abc");
+  src.insert_keyword("bcd");
+  src.insert_keyword("cde");
+
+  std::stringstream valid_stream(std::ios::in | std::ios::out | std::ios::binary);
+  src.dump(valid_stream);
+  const std::string valid_bytes = valid_stream.str();
+  CASE_EXPECT_GT(valid_bytes.size(), static_cast<size_t>(40));
+
+  // Pre-populate target to verify failed load() calls never corrupt existing state.
+  atfw::util::string::ac_automation<> target;
+  target.insert_keyword("keepme");
+  CASE_EXPECT_EQ(1, target.match("keepme").size());
+
+  // 1. Every truncated prefix of a valid dump must be rejected.
+  for (size_t cut = 0; cut < valid_bytes.size(); ++cut) {
+    std::stringstream truncated(valid_bytes.substr(0, cut), std::ios::in | std::ios::binary);
+    CASE_EXPECT_FALSE(target.load(truncated));
+  }
+
+  // 2. Malformed headers, overflows, and crafted huge counts must be rejected without OOM/hang.
+  const std::string skip_zeros(32, '\0');
+  const std::string bad_inputs[] = {
+      "",
+      "WRONGMAGIC 1\r\nnode 1\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 4\r\nnode 1\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION abc\r\nnode 1\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 99999999999\r\nnode 1\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 1\r\nnocase 1\r\n",
+      "ACAUTOMATION 1\r\nbadline 1\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 1\r\nnode 0\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 1\r\nnode 4294967295\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 1\r\nnode 99999999999\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 1\r\nnode 100000000\r\n\r\n" + skip_zeros,
+      "ACAUTOMATION 1\r\nnode 1\r\nnot_blank\r\n" + skip_zeros,
+      // Crafted huge matched_string length varint (0xFFFFFFFF -> 2^30 - 1) with no string payload.
+      "ACAUTOMATION 1\r\nnode 1\r\n\r\n" + skip_zeros + std::string("\x00\x00\xFF\xFF\xFF\xFF", 6),
+      // Mismatched node idx (node 0 reports idx = 1).
+      "ACAUTOMATION 1\r\nnode 1\r\n\r\n" + skip_zeros + std::string("\x01\x00\x00\x00", 4),
+      // Out-of-range failed_ index (failed_ = 5 >= node_count = 1).
+      "ACAUTOMATION 1\r\nnode 1\r\n\r\n" + skip_zeros + std::string("\x00\x05\x00\x00", 4),
+      // Out-of-range edge target (next_['a'] = 5 >= node_count = 1).
+      "ACAUTOMATION 1\r\nnode 1\r\n\r\n" + skip_zeros +
+          std::string("\x00\x00\x00\x01"
+                      "a\x05",
+                      6),
+  };
+  for (size_t i = 0; i < sizeof(bad_inputs) / sizeof(bad_inputs[0]); ++i) {
+    std::stringstream bad_stream(bad_inputs[i], std::ios::in | std::ios::binary);
+    CASE_EXPECT_FALSE(target.load(bad_stream));
+  }
+
+  // Verify existing automaton survived all failed load attempts intact.
+  CASE_EXPECT_FALSE(target.is_nocase());
+  CASE_EXPECT_EQ(1, target.match("keepme").size());
+  CASE_EXPECT_EQ(0, target.match("abc").size());
+}
