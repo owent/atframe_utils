@@ -1,0 +1,74 @@
+# Copyright 2026 atframework
+name: Stress Test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "include/**"
+      - "src/**"
+      - "CMakeLists.txt"
+      - "project/cmake/**"
+      - "test/**"
+      - "tools/**"
+      - "ci/**"
+      - ".github/workflows/stress.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "include/**"
+      - "src/**"
+      - "CMakeLists.txt"
+      - "project/cmake/**"
+      - "test/**"
+      - "tools/**"
+      - "ci/**"
+      - ".github/workflows/stress.yml"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "External corpus stress profile (full or quick)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - quick
+
+permissions:
+  contents: read
+
+jobs:
+  stress:
+    name: Comprehensive Stress Test (Clang C++14 ASan/UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Generate cache key
+        shell: bash
+        run: git submodule > '.github/.cache-key'
+      - name: Cache packages
+        uses: actions/cache@v5
+        with:
+          path: |
+            third_party/install
+          key: ${{ runner.os }}-stress-clang-openssl-${{ hashFiles('.github/.cache-key') }}
+      - name: Build & Run Comprehensive Stress Suite
+        shell: bash
+        env:
+          USE_CC: clang
+          USE_SSL: openssl
+          STRESS_PROFILE: ${{ inputs.profile || 'full' }}
+        run: |
+          bash ci/do_ci.sh stress ;
+      - name: Show unified stress summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f build_jobs_stress/stress_report/summary.json ]; then
+            cat build_jobs_stress/stress_report/summary.json
+          fi

@@ -132,9 +132,9 @@ class ATFRAMEWORK_UTILS_API_HEAD_ONLY lock_free_array {
     return nullptr;
   }
 
-  bool empty() const { return start_ != end_; }
+  bool empty() const { return start_.load() == end_.load(); }
 
-  size_t size() const { return (data_.size() + end_ - start_) % data_.size(); }
+  size_t size() const { return (data_.size() + end_.load() - start_.load()) % data_.size(); }
 
   size_t capacity() const { return data_.capacity(); }
 

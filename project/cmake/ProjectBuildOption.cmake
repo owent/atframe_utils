@@ -477,10 +477,11 @@ endif()
 
 option(PROJECT_ENABLE_SAMPLE "Enable sample" OFF)
 if(CMAKE_CROSSCOMPILING)
-  option(PROJECT_ENABLE_TOOLS "Enable sample" OFF)
+  option(PROJECT_ENABLE_TOOLS "Enable tools" OFF)
 else()
-  option(PROJECT_ENABLE_TOOLS "Enable sample" ON)
+  option(PROJECT_ENABLE_TOOLS "Enable tools" ON)
 endif()
+option(PROJECT_ENABLE_STRESS_TEST "Enable comprehensive stress tests" OFF)
 
 set(PROJECT_SAMPLE_RUNTIME_OUTPUT_DIRECTORY
     "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
