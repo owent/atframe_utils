@@ -1022,6 +1022,7 @@ static inline void reset(EVP_PKEY_CTX *&ctx) {
   ctx = nullptr;
 }
 
+#    if !defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
 static inline void reset(BIGNUM *&bn) {
   if (nullptr == bn) {
     return;
@@ -1030,6 +1031,7 @@ static inline void reset(BIGNUM *&bn) {
   BN_free(bn);
   bn = nullptr;
 }
+#    endif
 
 #    ifdef CRYPTO_USE_OPENSSL_WITH_OSSL_APIS
 static inline void reset(OSSL_DECODER_CTX *&ctx) {
@@ -1058,7 +1060,7 @@ static inline void reset(OSSL_PARAM *&ossl) {
   OSSL_PARAM_free(ossl);
   ossl = nullptr;
 }
-#    else
+#    elif !defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
 static inline void reset(DH *&dh) {
   if (nullptr == dh) {
     return;
