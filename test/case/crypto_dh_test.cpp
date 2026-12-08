@@ -5,6 +5,10 @@
 #endif
 #include "algorithm/crypto_dh.h"
 #include <cstring>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 #include "algorithm/crypto_cipher.h"
 #include "common/file_system.h"
 #include "frame/test_macros.h"
@@ -799,6 +803,7 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
   size_t available_count = 0;
   size_t exchange_ok = 0;
   const int repeat_times = 8;
+  atfw::util::crypto::dh::shared_context::ptr_t client_shared_ctx;
 
   for (const kem_case &test_case : cases) {
     bool available = crypto_dh_test_has_kem(test_case.name);
@@ -812,13 +817,18 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
     }
 
     ++available_count;
+    if (!client_shared_ctx) {
+      client_shared_ctx = atfw::util::crypto::dh::shared_context::create();
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                     client_shared_ctx->init(atfw::util::crypto::dh::method_t::kKem));
+    }
     std::string full_name = std::string("kem:") + test_case.name;
     atfw::util::crypto::dh::shared_context::ptr_t shared_ctx = atfw::util::crypto::dh::shared_context::create();
     CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, shared_ctx->init(full_name.c_str()));
     CASE_EXPECT_EQ(atfw::util::crypto::dh::method_t::kKem, shared_ctx->get_method());
 
     // 1. Static-configure KEM roundtrip via standard make_params/make_public/read_public/calc_secret APIs
-    std::vector<unsigned char> previous_secret;
+    atfw::util::crypto::dh::secret_buffer previous_secret;
     bool all_raw_ok = true;
     for (int round = 0; round < repeat_times; ++round) {
       atfw::util::crypto::dh initiator_dh;
@@ -829,8 +839,8 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
       std::vector<unsigned char> dummy_params;
       std::vector<unsigned char> public_key;
       std::vector<unsigned char> ciphertext;
-      std::vector<unsigned char> responder_secret;
-      std::vector<unsigned char> initiator_secret;
+      atfw::util::crypto::dh::secret_buffer responder_secret;
+      atfw::util::crypto::dh::secret_buffer initiator_secret;
 
       CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, initiator_dh.make_params(dummy_params));
       CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, initiator_dh.make_public(public_key));
@@ -845,7 +855,14 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
 
       // Initiator decapsulates directly via calc_secret(secret, ct, ct_len) on even rounds,
       // and via read_public(ct, ct_len) + calc_secret(secret) on odd rounds.
-      if (0 == (round % 2)) {
+      if (0 == round) {
+        initiator_secret = atfw::util::crypto::dh::secret_buffer(ciphertext.size());
+        if (!ciphertext.empty()) {
+          memcpy(initiator_secret.data(), ciphertext.data(), ciphertext.size());
+        }
+        CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
+                       initiator_dh.calc_secret(initiator_secret, initiator_secret.data(), initiator_secret.size()));
+      } else if (0 == (round % 2)) {
         CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
                        initiator_dh.calc_secret(initiator_secret, ciphertext.data(), ciphertext.size()));
       } else {
@@ -867,7 +884,7 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
       if (!previous_secret.empty() && previous_secret.size() == initiator_secret.size()) {
         CASE_EXPECT_NE(0, memcmp(previous_secret.data(), initiator_secret.data(), initiator_secret.size()));
       }
-      previous_secret = initiator_secret;
+      previous_secret = std::move(initiator_secret);
     }
 
     // 2. Framed TLS-style KEM handshake roundtrip (make_params -> read_params -> make_public -> calc_secret)
@@ -875,19 +892,16 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
     {
       atfw::util::crypto::dh server_dh;
       atfw::util::crypto::dh client_dh;
-      atfw::util::crypto::dh::shared_context::ptr_t client_shared_ctx =
-          atfw::util::crypto::dh::shared_context::create();
       CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.init(shared_ctx));
-      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
-                     client_shared_ctx->init(atfw::util::crypto::dh::method_t::kKem));
       CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, client_dh.init(client_shared_ctx));
 
       std::vector<unsigned char> switch_params;
       std::vector<unsigned char> switch_public;
-      std::vector<unsigned char> client_secret;
-      std::vector<unsigned char> server_secret;
+      atfw::util::crypto::dh::secret_buffer client_secret;
+      atfw::util::crypto::dh::secret_buffer server_secret;
 
       CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.make_params(switch_params));
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kAlreadyInited, server_dh.init(shared_ctx));
       CASE_EXPECT_EQ(5 + test_case.public_key_size, switch_params.size());
 
       CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk,
@@ -906,6 +920,9 @@ CASE_TEST(crypto_dh, kem_algorithm_adaptation) {
         CASE_EXPECT_EQ(0, memcmp(client_secret.data(), server_secret.data(), server_secret.size()));
         framed_ok = (0 == memcmp(client_secret.data(), server_secret.data(), server_secret.size()));
       }
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kOk, server_dh.close());
+      CASE_EXPECT_EQ(atfw::util::crypto::dh::error_code_t::kNotInited, server_dh.calc_secret(server_secret));
+      CASE_EXPECT_TRUE(server_secret.empty());
     }
 
     if (all_raw_ok && framed_ok) {

@@ -120,7 +120,7 @@ class dh {
     ATFRAMEWORK_UTILS_API shared_context();
 
    public:
-    ATFRAMEWORK_UTILS_API shared_context(creator_helper &helper);
+    ATFRAMEWORK_UTILS_API explicit shared_context(creator_helper &helper);
     ATFRAMEWORK_UTILS_API ~shared_context();
     ATFRAMEWORK_UTILS_API static ptr_t create();
 
@@ -189,6 +189,7 @@ class dh {
   /**
    * @brief initialize
    * @param shared_context shared context
+   * @note Close this exchange before initializing it again.
    * @return error_code_t::kOk or error code
    */
   ATFRAMEWORK_UTILS_API error_code_t init(shared_context::ptr_t shared_context);
@@ -264,6 +265,28 @@ class dh {
   ATFRAMEWORK_UTILS_API error_code_t read_public(const unsigned char *input, size_t ilen,
                                                  std::vector<unsigned char> *kem_ciphertext = nullptr);
 
+  /** Owns secret bytes and wipes them when replaced or destroyed. */
+  class secret_buffer {
+   public:
+    secret_buffer() noexcept = default;
+    ATFRAMEWORK_UTILS_API explicit secret_buffer(size_t size);
+    ATFRAMEWORK_UTILS_API ~secret_buffer();
+
+    secret_buffer(const secret_buffer &) = delete;
+    secret_buffer &operator=(const secret_buffer &) = delete;
+    ATFRAMEWORK_UTILS_API secret_buffer(secret_buffer &&other) noexcept;
+    ATFRAMEWORK_UTILS_API secret_buffer &operator=(secret_buffer &&other) noexcept;
+
+    ATFW_UTIL_FORCEINLINE unsigned char *data() noexcept { return bytes_.data(); }
+    ATFW_UTIL_FORCEINLINE const unsigned char *data() const noexcept { return bytes_.data(); }
+    ATFW_UTIL_FORCEINLINE size_t size() const noexcept { return bytes_.size(); }
+    ATFW_UTIL_FORCEINLINE bool empty() const noexcept { return bytes_.empty(); }
+
+   private:
+    friend class dh;
+    std::vector<unsigned char> bytes_;
+  };
+
   /**
    * @brief          Derive and export the shared secret (G^Y)^X mod P or KEM shared secret
    *
@@ -274,10 +297,15 @@ class dh {
    *                            or decapsulates the ciphertext previously supplied to read_public(ct, ct_len).
    *                            Ignored for DH/ECDH.
    * @param kem_ciphertext_size size of kem_ciphertext in bytes
+   * @note Any previous output is wiped when replaced, including on a failed calculation.
    *
    * @return         error_code_t::kOk if successful, or error code
    *
    */
+  ATFRAMEWORK_UTILS_API error_code_t calc_secret(secret_buffer &output, const unsigned char *kem_ciphertext = nullptr,
+                                                 size_t kem_ciphertext_size = 0);
+
+  /** Legacy output overload. Use secret_buffer for automatic wiping on destruction. */
   ATFRAMEWORK_UTILS_API error_code_t calc_secret(std::vector<unsigned char> &output,
                                                  const unsigned char *kem_ciphertext = nullptr,
                                                  size_t kem_ciphertext_size = 0);

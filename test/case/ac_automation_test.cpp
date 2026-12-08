@@ -4,7 +4,9 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iostream>
 #include <sstream>
+#include <string>
 
 #include "common/file_system.h"
 #include "frame/test_macros.h"
@@ -129,6 +131,78 @@ CASE_TEST(ac_automation, match_char) {
 
   res = actree.match("");
   CASE_EXPECT_EQ(0, res.size());
+}
+
+CASE_TEST(ac_automation, copies_and_results_own_their_data) {
+  atfw::util::string::ac_automation<> original;
+  original.set_nocase(true);
+  original.insert_keyword("Alpha");
+  auto copy = original;
+  atfw::util::string::ac_automation<> assigned;
+  assigned = original;
+  copy.insert_keyword("Alpine");
+  assigned.insert_keyword("Alphabet");
+
+  CASE_EXPECT_TRUE(original.match("alpine").empty());
+  CASE_EXPECT_EQ(1, copy.match("alpine").size());
+  CASE_EXPECT_TRUE(assigned.match("alpine").empty());
+  auto matches = original.match("ALPHA");
+  CASE_EXPECT_EQ(1, matches.size());
+  if (matches.empty()) {
+    return;
+  }
+  original.insert_keyword("ALPHA");
+  original.reset();
+  CASE_EXPECT_EQ(std::string("Alpha"), *matches.front().keyword);
+  CASE_EXPECT_EQ(0, matches.front().start);
+  CASE_EXPECT_EQ(5, matches.front().length);
+}
+
+CASE_TEST(ac_automation, iterative_scan_preserves_skipped_match_range) {
+  atfw::util::string::ac_automation<> dictionary;
+  constexpr size_t kLength = 16384;
+  std::string keyword(kLength, 'A');
+  keyword.push_back('B');
+  dictionary.set_nocase(true);
+  dictionary.set_skip(' ');
+  dictionary.insert_keyword(keyword);
+  std::string input = "?" + std::string(kLength, 'a') + std::string(kLength, ' ') + "b";
+  auto matches = dictionary.match(input);
+  CASE_EXPECT_EQ(1, matches.size());
+  if (!matches.empty()) {
+    CASE_EXPECT_EQ(1, matches.front().start);
+    CASE_EXPECT_EQ(input.size() - 1, matches.front().length);
+    CASE_EXPECT_EQ(keyword, *matches.front().keyword);
+  }
+}
+
+CASE_TEST(ac_automation, load_honors_budget_and_leaves_following_dictionary) {
+  using automation_t = atfw::util::string::ac_automation<>;
+  automation_t source;
+  source.insert_keyword("cat");
+  std::stringstream image;
+  source.dump(image);
+  const std::string bytes = image.str();
+
+  automation_t restored;
+  restored.insert_keyword("old");
+  automation_t::load_options options;
+  options.max_file_bytes = bytes.size() - 1;
+  options.max_nodes = 4;
+  CASE_EXPECT_FALSE(restored.load(image, options));
+  CASE_EXPECT_EQ(1, restored.match("old").size());
+
+  options.max_file_bytes = bytes.size();
+  options.max_nodes = 3;
+  std::stringstream nodes(bytes);
+  CASE_EXPECT_FALSE(restored.load(nodes, options));
+  CASE_EXPECT_EQ(1, restored.match("old").size());
+
+  options.max_nodes = 4;
+  std::stringstream combined(bytes + bytes);
+  CASE_EXPECT_TRUE(restored.load(combined, options));
+  CASE_EXPECT_TRUE(restored.load(combined, options));
+  CASE_EXPECT_EQ(1, restored.match("cat").size());
 }
 
 CASE_TEST(ac_automation, prefix) {
