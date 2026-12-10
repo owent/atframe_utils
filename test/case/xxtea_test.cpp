@@ -68,3 +68,20 @@ CASE_TEST(xxtea, input_output) {
     CASE_EXPECT_EQ(8, olen);
   }
 }
+
+CASE_TEST(xxtea, unaligned_buffer) {
+  atfw::util::xxtea_key key;
+  unsigned char storage[16] = {0};
+  unsigned char *unaligned_buf = storage + 1;
+
+  for (int i = 0; i < 6; ++i) {
+    atfw::util::xxtea_setup(&key, xtea_test_key[i]);
+
+    memcpy(unaligned_buf, xtea_test_pt[i], 8);
+    atfw::util::xxtea_encrypt(&key, unaligned_buf, 8);
+    CASE_EXPECT_EQ(0, memcmp(unaligned_buf, xtea_test_ct[i], 8));
+
+    atfw::util::xxtea_decrypt(&key, unaligned_buf, 8);
+    CASE_EXPECT_EQ(0, memcmp(unaligned_buf, xtea_test_pt[i], 8));
+  }
+}

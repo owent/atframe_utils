@@ -53,6 +53,16 @@ template <typename Ty>
 struct ATFW_UTIL_SYMBOL_LOCAL xxtea_check_length_delegate {
   static constexpr const bool value = sizeof(Ty) > sizeof(uint32_t);
 };
+
+ATFW_UTIL_FORCEINLINE static uint32_t xxtea_load_u32(const unsigned char *base, uint32_t index) {
+  uint32_t val = 0;
+  memcpy(&val, base + (static_cast<size_t>(index) << 2), sizeof(val));
+  return val;
+}
+
+ATFW_UTIL_FORCEINLINE static void xxtea_store_u32(unsigned char *base, uint32_t index, uint32_t val) {
+  memcpy(base + (static_cast<size_t>(index) << 2), &val, sizeof(val));
+}
 }  // namespace
 
 ATFRAMEWORK_UTILS_API void xxtea_setup(xxtea_key *k, const unsigned char filled[4 * sizeof(uint32_t)]) {
@@ -78,7 +88,7 @@ ATFRAMEWORK_UTILS_API void xxtea_encrypt(const xxtea_key *key, void *buffer, siz
     return;
   }
 
-  uint32_t *v = reinterpret_cast<uint32_t *>(buffer);
+  unsigned char *v = reinterpret_cast<unsigned char *>(buffer);
   uint32_t n = static_cast<uint32_t>(len >> 2);
 
   uint32_t y = 0, z = 0, sum = 0;
@@ -86,16 +96,18 @@ ATFRAMEWORK_UTILS_API void xxtea_encrypt(const xxtea_key *key, void *buffer, siz
 
   rounds = 6 + (52 / n);
   sum = 0;
-  z = v[n - 1];
+  z = xxtea_load_u32(v, n - 1);
   do {
     sum += XXTEA_DELTA;
     e = (sum >> 2) & 3;
     for (p = 0; p < n - 1; p++) {
-      y = v[p + 1];
-      z = v[p] += XXTEA_MX;
+      y = xxtea_load_u32(v, p + 1);
+      z = xxtea_load_u32(v, p) + XXTEA_MX;
+      xxtea_store_u32(v, p, z);
     }
-    y = v[0];
-    z = v[n - 1] += XXTEA_MX;
+    y = xxtea_load_u32(v, 0);
+    z = xxtea_load_u32(v, n - 1) + XXTEA_MX;
+    xxtea_store_u32(v, n - 1, z);
   } while (--rounds);
 }
 
@@ -144,7 +156,7 @@ ATFRAMEWORK_UTILS_API void xxtea_decrypt(const xxtea_key *key, void *buffer, siz
     return;
   }
 
-  uint32_t *v = reinterpret_cast<uint32_t *>(buffer);
+  unsigned char *v = reinterpret_cast<unsigned char *>(buffer);
   uint32_t n = static_cast<uint32_t>(len >> 2);
 
   uint32_t y = 0, z = 0, sum = 0;
@@ -152,15 +164,17 @@ ATFRAMEWORK_UTILS_API void xxtea_decrypt(const xxtea_key *key, void *buffer, siz
 
   rounds = 6 + (52 / n);
   sum = rounds * XXTEA_DELTA;
-  y = v[0];
+  y = xxtea_load_u32(v, 0);
   do {
     e = (sum >> 2) & 3;
     for (p = n - 1; p > 0; p--) {
-      z = v[p - 1];
-      y = v[p] -= XXTEA_MX;
+      z = xxtea_load_u32(v, p - 1);
+      y = xxtea_load_u32(v, p) - XXTEA_MX;
+      xxtea_store_u32(v, p, y);
     }
-    z = v[n - 1];
-    y = v[0] -= XXTEA_MX;
+    z = xxtea_load_u32(v, n - 1);
+    y = xxtea_load_u32(v, 0) - XXTEA_MX;
+    xxtea_store_u32(v, 0, y);
     sum -= XXTEA_DELTA;
   } while (--rounds);
 }

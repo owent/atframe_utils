@@ -5,8 +5,32 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
+
+#if !defined(_M_ARM64EC) && (defined(_M_X64) || defined(__x86_64__))
+#  if defined(_MSC_VER) || defined(__GNUC__) || defined(__clang__)
+#    define ATFW_UTIL_CRC_X86 1
+#    include <immintrin.h>
+#    if defined(_MSC_VER)
+#      include <intrin.h>
+#    else
+#      include <cpuid.h>
+#    endif
+#  endif
+#elif defined(_M_ARM64) && defined(_MSC_VER)
+#  define ATFW_UTIL_CRC_ARM64 1
+#  include <intrin.h>
+#  include <windows.h>
+#elif defined(__AARCH64EL__) && (defined(__GNUC__) || defined(__clang__))
+#  if defined(__linux__) || defined(__ARM_FEATURE_CRC32)
+#    define ATFW_UTIL_CRC_ARM64 1
+#    include <arm_acle.h>
+#    if defined(__linux__) && !defined(__ARM_FEATURE_CRC32)
+#      include <asm/hwcap.h>
+#      include <sys/auxv.h>
+#    endif
+#  endif
+#endif
 
 #include "algorithm/crc.h"
 
@@ -174,45 +198,160 @@ static constexpr const uint64_t crc64_tab[256] = {
     UINT64_C(0x29b7d047efec8728),
 };
 
+template <bool Reflected, class UInt>
+static constexpr UInt crc_byte(UInt crc, unsigned char byte, const UInt (&table)[256]) {
+  return Reflected ? static_cast<UInt>((crc >> 8) ^ table[static_cast<unsigned char>(crc) ^ byte])
+                   : static_cast<UInt>((crc << 8) ^
+                                       table[static_cast<unsigned char>(crc >> (8 * (sizeof(UInt) - 1))) ^ byte]);
+}
+
+template <bool Reflected, class UInt>
+static UInt crc_table(const unsigned char *data, size_t size, UInt crc, const UInt (&table)[256]) {
+  for (size_t i = 0; i < size; ++i) {
+    crc = crc_byte<Reflected>(crc, data[i], table);
+  }
+  return crc;
+}
+
+#if defined(ATFW_UTIL_CRC_X86)
+static bool crc_x86_available() {
+  static const bool available = []() {
+    // CPUID leaf 1 ECX bits for PCLMULQDQ and SSSE3.
+    constexpr unsigned int required = (1u << 1) | (1u << 9);
+#  if defined(_MSC_VER)
+    int registers[4] = {};
+    __cpuid(registers, 1);
+    return (static_cast<unsigned int>(registers[2]) & required) == required;
+#  else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid(1, &eax, &ebx, &ecx, &edx) != 0 && (ecx & required) == required;
+#  endif
+  }();
+  return available;
+}
+
+template <bool Reflected, class UInt>
+static constexpr UInt crc_shift(size_t bytes, const UInt (&table)[256]) {
+  UInt crc = 1;
+  for (size_t i = 0; i < bytes; ++i) {
+    crc = crc_byte<Reflected>(crc, 0, table);
+  }
+  return crc;
+}
+
+template <bool Reflected, class UInt>
+#  if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("pclmul,ssse3")))
+#  else
+__declspec(noinline)
+#  endif
+static UInt crc_fold_x86(const unsigned char *data, size_t size, UInt crc, const UInt (&table)[256], UInt low_factor,
+                         UInt high_factor) {
+  constexpr size_t block_size = sizeof(__m128i);
+  const __m128i reverse_bytes = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+  const __m128i factors = _mm_set_epi64x(static_cast<int64_t>(high_factor), static_cast<int64_t>(low_factor));
+  __m128i folded = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data));
+  if (Reflected) {
+    folded = _mm_xor_si128(folded, _mm_set_epi64x(0, static_cast<int64_t>(crc)));
+  } else {
+    folded =
+        _mm_xor_si128(_mm_shuffle_epi8(folded, reverse_bytes),
+                      _mm_set_epi64x(static_cast<int64_t>(static_cast<uint64_t>(crc) << (64 - 8 * sizeof(UInt))), 0));
+  }
+
+  // The two carry-less products shift each half to the next block modulo the CRC polynomial.
+  data += block_size;
+  size -= block_size;
+  while (size >= block_size) {
+    __m128i next = _mm_loadu_si128(reinterpret_cast<const __m128i *>(data));
+    if (!Reflected) {
+      next = _mm_shuffle_epi8(next, reverse_bytes);
+    }
+    folded = _mm_xor_si128(
+        next, _mm_xor_si128(_mm_clmulepi64_si128(folded, factors, 0x00), _mm_clmulepi64_si128(folded, factors, 0x11)));
+    data += block_size;
+    size -= block_size;
+  }
+
+  unsigned char last_block[block_size];
+  if (!Reflected) {
+    folded = _mm_shuffle_epi8(folded, reverse_bytes);
+  }
+  _mm_storeu_si128(reinterpret_cast<__m128i *>(last_block), folded);
+  crc = crc_table<Reflected>(last_block, block_size, UInt{0}, table);
+  return crc_table<Reflected>(data, size, crc, table);
+}
+#endif
+
+#if defined(ATFW_UTIL_CRC_ARM64)
+static bool crc32_arm64_available() {
+#  if defined(_WIN32)
+  static const bool available = IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) != FALSE;
+  return available;
+#  elif defined(__ARM_FEATURE_CRC32)
+  return true;
+#  else
+  static const bool available = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+  return available;
+#  endif
+}
+
+#  if defined(__clang__)
+__attribute__((target("crc")))
+#  elif defined(__GNUC__)
+__attribute__((target("+crc")))
+#  elif defined(_MSC_VER)
+__declspec(noinline)
+#  endif
+static uint32_t crc32_arm64(const unsigned char *data, size_t size, uint32_t crc) {
+  while (size >= sizeof(uint64_t)) {
+    uint64_t word;
+    std::memcpy(&word, data, sizeof(word));
+    crc = __crc32d(crc, word);
+    data += sizeof(word);
+    size -= sizeof(word);
+  }
+  return crc_table<true>(data, size, crc, crc32_tab);
+}
+#endif
+
+template <bool Reflected, class UInt, const UInt (&Table)[256]>
+static UInt crc_dispatch(const unsigned char *data, size_t size, UInt crc) {
+  if (data == nullptr) {
+    return crc;
+  }
+
+#if defined(ATFW_UTIL_CRC_X86)
+  // Pay for folding and the final table reduction only for longer inputs.
+  constexpr size_t min_fold_size = 64;
+  if (size >= min_fold_size && crc_x86_available()) {
+    // Advancing by a zero byte multiplies by x^-8 for a reflected CRC and x^8 otherwise.
+    // Across a 16-byte block, the low half moves by 16 bytes and the high half has an 8-byte offset.
+    constexpr UInt low_factor = crc_shift<Reflected>(16, Table);
+    constexpr UInt high_factor = crc_shift<Reflected>(Reflected ? 8 : 24, Table);
+    return crc_fold_x86<Reflected>(data, size, crc, Table, low_factor, high_factor);
+  }
+#endif
+  return crc_table<Reflected>(data, size, crc, Table);
+}
+
 }  // namespace
 
 ATFRAMEWORK_UTILS_API uint16_t crc16(const unsigned char *s, size_t l, uint16_t init_val) {
-  if (s == nullptr) {
-    return init_val;
-  }
-  size_t j = 0;
-  for (j = 0; j < l; ++j) {
-    unsigned char byte = s[j];
-    init_val =
-        static_cast<uint16_t>(init_val << 8) ^ crc16_tab[((init_val >> 8) ^ static_cast<uint16_t>(byte)) & 0x00FF];
-  }
-  return init_val;
+  return crc_dispatch<false, uint16_t, crc16_tab>(s, l, init_val);
 }
 
 ATFRAMEWORK_UTILS_API uint32_t crc32(const unsigned char *s, size_t l, uint32_t init_val) {
-  if (s == nullptr) {
-    return init_val;
+#if defined(ATFW_UTIL_CRC_ARM64)
+  if (s != nullptr && l >= sizeof(uint64_t) && crc32_arm64_available()) {
+    return crc32_arm64(s, l, init_val);
   }
-  size_t j = 0;
-  for (j = 0; j < l; ++j) {
-    unsigned char byte = s[j];
-    init_val = crc32_tab[static_cast<unsigned char>(init_val) ^ static_cast<uint32_t>(byte)] ^ (init_val >> 8);
-  }
-
-  return init_val;
+#endif
+  return crc_dispatch<true, uint32_t, crc32_tab>(s, l, init_val);
 }
 
 ATFRAMEWORK_UTILS_API uint64_t crc64(const unsigned char *s, size_t l, uint64_t init_val) {
-  if (s == nullptr) {
-    return init_val;
-  }
-  size_t j = 0;
-  for (j = 0; j < l; ++j) {
-    unsigned char byte = s[j];
-    init_val = crc64_tab[static_cast<unsigned char>(init_val) ^ static_cast<uint64_t>(byte)] ^ (init_val >> 8);
-  }
-
-  return init_val;
+  return crc_dispatch<true, uint64_t, crc64_tab>(s, l, init_val);
 }
 ATFRAMEWORK_UTILS_NAMESPACE_END
 

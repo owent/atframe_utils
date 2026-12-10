@@ -1,7 +1,7 @@
 // Copyright 2026 atframework
 //
 // @file crc.h
-// @brief mapping方法实现的crc16/crc32/crc64算法
+// @brief crc16/crc32/crc64 算法，支持硬件加速和查表回退
 // Licensed under the MIT licenses.
 //
 // @version 1.0
