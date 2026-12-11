@@ -307,7 +307,12 @@ static uint32_t crc32_arm64(const unsigned char *data, size_t size, uint32_t crc
   while (size >= sizeof(uint64_t)) {
     uint64_t word;
     std::memcpy(&word, data, sizeof(word));
+#  if defined(__clang__) && defined(__linux__) && !defined(__ARM_FEATURE_CRC32)
+    // Older Clang headers hide the ACLE wrapper when the translation unit targets baseline ARMv8-A.
+    crc = __builtin_arm_crc32d(crc, word);
+#  else
     crc = __crc32d(crc, word);
+#  endif
     data += sizeof(word);
     size -= sizeof(word);
   }
