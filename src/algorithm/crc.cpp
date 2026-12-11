@@ -22,7 +22,8 @@
 #  include <intrin.h>
 #  include <windows.h>
 #elif defined(__AARCH64EL__) && (defined(__GNUC__) || defined(__clang__))
-#  if defined(__linux__) || defined(__ARM_FEATURE_CRC32)
+// GCC before 6 needs CRC enabled for the whole translation unit.
+#  if defined(__ARM_FEATURE_CRC32) || (defined(__linux__) && (defined(__clang__) || __GNUC__ >= 6))
 #    define ATFW_UTIL_CRC_ARM64 1
 #    include <arm_acle.h>
 #    if defined(__linux__) && !defined(__ARM_FEATURE_CRC32)
@@ -298,7 +299,7 @@ static bool crc32_arm64_available() {
 
 #  if defined(__clang__)
 __attribute__((target("crc")))
-#  elif defined(__GNUC__)
+#  elif defined(__GNUC__) && __GNUC__ >= 6
 __attribute__((target("+crc")))
 #  elif defined(_MSC_VER)
 __declspec(noinline)
